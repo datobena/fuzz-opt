@@ -1,0 +1,8 @@
+import json,subprocess,shlex,datetime,hashlib
+from pathlib import Path
+R=Path('/home/sefcom/asu/project/test/benchmark/analysis/fuzz-opt');D=R/'data/paper/pc_table_replay';j=json.load(open(D/'source_inventory.json'));rows=[];docker=['docker','-H','unix:///tmp/paper-edge-dind/docker.sock']
+for row in j['rows']:
+ check=subprocess.run(docker+['image','inspect',row['image_id']],capture_output=True)
+ if check.returncode:continue
+ paths=['/src/'+name for name in row['src_copy'] if (Path(row['source_root'])/name).is_dir()];script='''for p in "$@"; do if [ -e "$p/.git" ]; then h=$(git -c safe.directory='*' -C "$p" rev-parse HEAD 2>/dev/null); printf '%s\\t%s\\n' "$p" "$h"; else printf '%s\\t%s\\n' "$p" UNKNOWN_NO_GIT_METADATA; fi; done''';q=subprocess.run(docker+['run','--rm','--network','none','--read-only','--cpuset-cpus','0','--entrypoint','/bin/bash',row['image_id'],'-c',script,'git-provenance',*paths],capture_output=True,text=True);assert q.returncode==0,(row['benchmark'],q.stderr);r={'benchmark':row['benchmark'],'image_id':row['image_id'],'operation':'LOCAL readonly network-disabled image git rev-parse only; no build/test/target/replay','stdout':q.stdout,'stderr':q.stderr,'git_revisions':[dict(zip(['image_path','commit'],l.split('\t',1))) for l in q.stdout.splitlines()]};rows.append(r);print(row['benchmark'],r['git_revisions'],flush=True)
+(D/'image_project_git_revisions.json').write_text(json.dumps({'generated_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'source_inventory_sha256':hashlib.sha256((D/'source_inventory.json').read_bytes()).hexdigest(),'rows':rows},indent=2)+'\n')
