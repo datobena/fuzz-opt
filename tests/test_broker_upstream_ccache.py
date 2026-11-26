@@ -35,7 +35,7 @@ def test_run_build_snapshot_upstream_branch(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(b, "_run", lambda cmd, *a, **k: (seen.setdefault("cmd", cmd), (0, ""))[1])
     monkeypatch.setattr(b, "_audit", lambda *a, **k: None)
-    monkeypatch.setattr(b, "_capture_reference", lambda ctx: None)
+    monkeypatch.setattr(b, "_capture_best", lambda ctx: None)
     owned = []
     monkeypatch.setattr(b, "_restore_ownership",
                         lambda ctx, **k: owned.append(ctx.ccache_dir) or True)

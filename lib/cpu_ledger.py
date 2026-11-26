@@ -140,13 +140,23 @@ def _current_trial() -> int | None:
 def record(
     stage: str, *, wall_s: float, cores: float, counts: bool = True,
     project: str | None = None, iter_n: int | None = None,
-    trial_id: int | None = None, t_start: float | None = None, **extra,
+    trial_id: int | None = None, t_start: float | None = None,
+    core_s: float | None = None, **extra,
 ) -> dict | None:
     """Append one stage record. Returns it, or None when recording is off.
 
     ``project`` / ``iter_n`` / ``trial_id`` override the thread's tags when not
     None -- for a writer that runs on behalf of an optimizer from a thread of
     its own (the broker).
+
+    ``core_s`` is the MEASURED CPU cost in core-seconds, when the work's own
+    cgroup was read (lib/cgroup_cpu.py). It overrides the default ``wall_s *
+    cores``, which is only an upper bound: a 38-core build billed 38 core-seconds
+    per wall-second was charged for cores that had already gone idle. ``cores``
+    is still recorded as the nominal width so the estimate stays reconstructable,
+    and the row carries ``cpu_source`` ("cgroup" vs "estimated") when the caller
+    sets it. None keeps the estimate. Ignored when ``counts`` is False (the row's
+    core_s is 0 regardless).
 
     Never raises: a failure to record must not take down an optimization round
     that is otherwise fine.
@@ -169,8 +179,10 @@ def record(
         "wall_s": round(wall_s, 3),
         "cores": cores,
         # The headline number. Zero for uncounted stages so a naive sum over the
-        # whole file still yields the CPU cost.
-        "core_s": round(wall_s * cores, 3) if counts else 0.0,
+        # whole file still yields the CPU cost; the measured cgroup value when the
+        # caller read it, else the wall_s * cores upper bound.
+        "core_s": (0.0 if not counts
+                   else round(core_s if core_s is not None else wall_s * cores, 3)),
         "counts": counts,
         "pid": os.getpid(),
     }
@@ -197,19 +209,28 @@ def timed(stage: str, *, cores: float = 1, counts: bool = True,
     are merged into the record. A stage that raises is still recorded, tagged
     ``error``, because failed work consumes CPU exactly like successful work --
     dropping it would understate the cost of a round that failed late.
+
+    A block that learns the work's MEASURED CPU only after it runs (a build that
+    reads its own cgroup; see lib/cgroup_cpu.py) sets ``info["measured_core_s"]``;
+    it is passed to record() as the core_s override rather than landing as a
+    field, so the charged number is the cgroup reading, not ``cores * wall``.
     """
     t0 = time.time()
     info: dict = {}
+
+    def _emit(**err):
+        merged = {**extra, **info}
+        core_s = merged.pop("measured_core_s", None)
+        record(stage, wall_s=time.time() - t0, cores=cores, counts=counts,
+               project=project, iter_n=iter_n, trial_id=trial_id, t_start=t0,
+               core_s=core_s, **merged, **err)
+
     try:
         yield info
     except BaseException as exc:  # noqa: BLE001 - re-raised immediately
-        record(stage, wall_s=time.time() - t0, cores=cores, counts=counts,
-               project=project, iter_n=iter_n, trial_id=trial_id, t_start=t0,
-               error=type(exc).__name__, **{**extra, **info})
+        _emit(error=type(exc).__name__)
         raise
-    record(stage, wall_s=time.time() - t0, cores=cores, counts=counts,
-           project=project, iter_n=iter_n, trial_id=trial_id, t_start=t0,
-           **{**extra, **info})
+    _emit()
 
 
 def load(path: str | os.PathLike) -> list[dict]:

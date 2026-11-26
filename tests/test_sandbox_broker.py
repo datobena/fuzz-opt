@@ -1,5 +1,6 @@
 """Tests for sandbox/broker.py — the only channel from the agent to docker."""
 import json
+from pathlib import Path
 
 import pytest
 
@@ -144,14 +145,16 @@ def test_crash_report_ignores_unsafe_names(tmp_path, monkeypatch):
     assert "unit_2" in script and "rm -rf" not in script
 
 
-def test_replay_time_returns_only_a_number(tmp_path, monkeypatch):
+def test_replay_time_reports_speedup_vs_best(tmp_path, monkeypatch):
     import sandbox.broker as b
-    # _run_replay returns a dict (seconds + host-side bracketing detail); the
-    # agent-facing reply must stay just the number plus repeats.
+    # _run_replay returns the kept-best comparison; the agent-facing reply carries
+    # speedup_vs_best, the candidate's and the best's seconds, and repeats.
     monkeypatch.setattr(b, "_run_replay",
-                        lambda ctx, repeats: {"seconds": 12.5, "bracketed": False})
+                        lambda ctx, repeats: {"speedup_vs_best": 1.2,
+                                              "seconds": 12.5, "best_seconds": 15.0})
     r = handle_request({"op": "replay_time", "repeats": 3}, _ctx(tmp_path))
-    assert r == {"ok": True, "seconds": 12.5, "repeats": 3}
+    assert r == {"ok": True, "speedup_vs_best": 1.2, "seconds": 12.5,
+                 "best_seconds": 15.0, "repeats": 3}
 
 
 def test_replay_repeats_is_clamped(tmp_path, monkeypatch):
@@ -160,7 +163,7 @@ def test_replay_repeats_is_clamped(tmp_path, monkeypatch):
     seen = {}
     def fake(ctx, repeats):
         seen["n"] = repeats
-        return {"seconds": 1.0, "bracketed": False}
+        return {"speedup_vs_best": 1.0, "seconds": 1.0, "best_seconds": 1.0}
     monkeypatch.setattr(b, "_run_replay", fake)
     handle_request({"op": "replay_time", "repeats": 10000}, _ctx(tmp_path))
     assert seen["n"] <= b.MAX_REPLAY_REPEATS
@@ -191,7 +194,8 @@ def test_socket_round_trip(tmp_path, monkeypatch):
     import sandbox.broker as b
 
     monkeypatch.setattr(b, "_run_replay",
-                        lambda ctx, repeats: {"seconds": 4.25, "bracketed": False})
+                        lambda ctx, repeats: {"speedup_vs_best": 1.5, "seconds": 4.25,
+                                              "best_seconds": 6.375})
     sock_path = str(tmp_path / "broker.sock")
     ctx = _ctx(tmp_path)
 
@@ -208,7 +212,8 @@ def test_socket_round_trip(tmp_path, monkeypatch):
     reply = json.loads(c.recv(65536).decode())
     c.close()
 
-    assert reply == {"ok": True, "seconds": 4.25, "repeats": 3}
+    assert reply == {"ok": True, "speedup_vs_best": 1.5, "seconds": 4.25,
+                     "best_seconds": 6.375, "repeats": 3}
 
 
 def test_socket_survives_garbage(tmp_path):
@@ -255,7 +260,7 @@ def test_an_op_that_raises_gets_a_json_error_and_the_broker_keeps_serving(
         if len(calls) == 1:
             raise TypeError(
                 "boom /home/x/results/exp1/libxml2-arvo-1972/optimized/smoke")
-        return {"seconds": 2.0}
+        return {"speedup_vs_best": 1.0, "seconds": 2.0, "best_seconds": 2.0}
 
     monkeypatch.setattr(b, "_run_replay", flaky)
     sock_path = str(tmp_path / "b3.sock")
@@ -284,7 +289,8 @@ def test_an_op_that_raises_gets_a_json_error_and_the_broker_keeps_serving(
         assert "boom" not in json.dumps(first)
         assert "arvo" not in json.dumps(first)
         assert t.is_alive(), "one failing op ended the broker"
-        assert ask() == {"ok": True, "seconds": 2.0, "repeats": 2}
+        assert ask() == {"ok": True, "speedup_vs_best": 1.0, "seconds": 2.0,
+                         "best_seconds": 2.0, "repeats": 2}
     finally:
         ctx.stop.set()
         t.join(timeout=5)
@@ -395,7 +401,7 @@ def test_stop_session_kills_in_flight_containers_and_refuses_new_ones(tmp_path, 
 
 
 def test_a_build_cut_short_by_the_session_end_records_no_result(tmp_path, monkeypatch):
-    """No reference binary, a failed reply, an audit entry that says why, and a
+    """No kept-best binary, a failed reply, an audit entry that says why, and a
     ledger row that keeps the CPU it used but is tagged session_ended."""
     import contextlib
     import subprocess
@@ -406,7 +412,8 @@ def test_a_build_cut_short_by_the_session_end_records_no_result(tmp_path, monkey
     monkeypatch.setattr(b, "core_lock", lambda cpu: contextlib.nullcontext())
     monkeypatch.setattr(b, "ownership_command", lambda image, paths: None)
     ctx = _ctx(tmp_path)
-    ctx.baseline_ref_dir = str(tmp_path / "ref")
+    ctx.out_dir = str(tmp_path / "out")
+    ctx.best_dir = str(tmp_path / "best")
     ctx.audit_log = str(tmp_path / "audit.log")
 
     def fake_run(cmd, **kw):
@@ -416,7 +423,7 @@ def test_a_build_cut_short_by_the_session_end_records_no_result(tmp_path, monkey
     monkeypatch.setattr(b.subprocess, "run", fake_run)
     r = handle_request({"op": "build"}, ctx)
     assert r["ok"] is False
-    assert not ctx.ref_ready and not (tmp_path / "ref").exists()
+    assert not ctx.best_ready and not (tmp_path / "best").exists()
     assert b.SESSION_ENDED_MSG in (tmp_path / "audit.log").read_text()
     row = json.loads(ledger.read_text().splitlines()[-1])
     assert row["stage"] == "broker_build" and row["session_ended"] is True
@@ -510,3 +517,163 @@ def test_chown_back_outside_a_session_is_named_labelled_and_timed(monkeypatch):
     assert b.chown_back("img", ["/tree"]) is False
     monkeypatch.setattr(b, "ownership_command", lambda image, paths: None)   # as root
     assert b.chown_back("img", ["/tree"]) is True
+
+
+# --- in-container replay timing (Change 1) ------------------------------------
+
+def test_parse_replay_ns_reads_the_in_container_marker():
+    import sandbox.broker as b
+    assert b._parse_replay_ns(
+        "coverage of 10 edges\n__REPLAY_NS__ 211844000\n") == 0.211844
+    assert b._parse_replay_ns("__REPLAY_NS__ 0") == 0.0
+
+
+def test_parse_replay_ns_missing_marker_is_none():
+    import sandbox.broker as b
+    assert b._parse_replay_ns("coverage of 10 edges, no marker here") is None
+    assert b._parse_replay_ns("") is None
+
+
+def test_replay_command_times_inside_the_container_and_keeps_the_exit_code(tmp_path):
+    import sandbox.broker as b
+    script = b._replay_command(_ctx(tmp_path))[-1]
+    assert "s=$(date +%s%N);" in script
+    assert "__REPLAY_NS__ $((e-s))" in script and ">&2" in script
+    assert script.rstrip().endswith("exit $rc")
+    # afl-showmap flags are unchanged.
+    assert "afl-showmap -C -i /corpus -o /dev/null -t 5000+ -m none" in script
+
+
+def test_timed_replay_uses_the_inner_marker_not_the_outer_wall(tmp_path, monkeypatch):
+    import sandbox.broker as b
+    ctx = _ctx(tmp_path)
+    # Coverage reported but no timing marker -> refuse to time it (never fall back
+    # to the outer wall clock).
+    monkeypatch.setattr(b, "_run",
+                        lambda cmd, t, ctx=None: (0, "coverage of 5 edges"))
+    assert b._timed_replay(ctx, str(tmp_path)) is None
+    # With the marker it returns the IN-CONTAINER seconds.
+    monkeypatch.setattr(
+        b, "_run",
+        lambda cmd, t, ctx=None: (0, "coverage of 5 edges\n__REPLAY_NS__ 1500000000\n"))
+    assert b._timed_replay(ctx, str(tmp_path)) == 1.5
+
+
+# --- replay vs the kept best, in alternating pairs (Change 2) -----------------
+
+def test_run_replay_times_best_and_candidate_in_alternating_pairs(tmp_path, monkeypatch):
+    import contextlib
+    import sandbox.broker as b
+    ctx = _ctx(tmp_path)
+    ctx.best_dir = str(tmp_path / "best")
+    ctx.best_ready = True
+    monkeypatch.setattr(b, "core_lock", lambda cpu: contextlib.nullcontext())
+    order = []
+
+    def fake_timed(c, out_dir):
+        order.append("best" if out_dir == ctx.best_dir else "cand")
+        return 2.0 if out_dir == ctx.best_dir else 1.0
+
+    monkeypatch.setattr(b, "_timed_replay", fake_timed)
+    r = b._run_replay(ctx, 2)
+    # best 2.0s / candidate 1.0s -> speedup_vs_best 2.0, candidate the faster one.
+    assert r == {"speedup_vs_best": 2.0, "seconds": 1.0, "best_seconds": 2.0}
+    # Pair 0 times best then candidate; pair 1 flips the order.
+    assert order == ["best", "cand", "cand", "best"]
+
+
+def test_run_replay_without_a_kept_best_is_a_failure(tmp_path):
+    import sandbox.broker as b
+    ctx = _ctx(tmp_path)                       # best_ready False, no best seeded
+    assert b._run_replay(ctx, 3) is None
+
+
+def test_run_replay_fails_if_any_pass_fails(tmp_path, monkeypatch):
+    import contextlib
+    import sandbox.broker as b
+    ctx = _ctx(tmp_path)
+    ctx.best_dir = str(tmp_path / "best")
+    ctx.best_ready = True
+    monkeypatch.setattr(b, "core_lock", lambda cpu: contextlib.nullcontext())
+    monkeypatch.setattr(b, "_timed_replay", lambda c, d: None)
+    assert b._run_replay(ctx, 3) is None
+
+
+# --- mark_best guard + seeding (Change 2) -------------------------------------
+
+def test_mark_best_requires_build_then_smoke_then_replay(tmp_path):
+    import sandbox.broker as b
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "fuzzer").write_bytes(b"CAND")
+    ctx = _ctx(tmp_path)
+    ctx.out_dir = str(out)
+    ctx.best_dir = str(tmp_path / "best")
+    # Nothing done yet -> refused.
+    ok, msg = b._run_mark_best(ctx)
+    assert ok is False and "refused" in msg
+    # Build + smoke but no replay -> still refused.
+    ctx.built_ok = True
+    ctx.smoked_ok = True
+    assert b._run_mark_best(ctx)[0] is False
+    # Build + smoke + replay -> marked; best now holds the candidate /out.
+    ctx.replayed_ok = True
+    ok, _ = b._run_mark_best(ctx)
+    assert ok is True and ctx.best_ready is True
+    assert (tmp_path / "best" / "fuzzer").read_bytes() == b"CAND"
+
+
+def test_build_resets_the_mark_best_sequence(tmp_path, monkeypatch):
+    import sandbox.broker as b
+    ctx = _ctx(tmp_path)
+    ctx.built_ok = ctx.smoked_ok = ctx.replayed_ok = True
+    monkeypatch.setattr(b, "_run_build", lambda c: (True, "ok"))
+    handle_request({"op": "build"}, ctx)
+    # A fresh build invalidates the prior smoke/replay: mark_best must be re-earned.
+    assert ctx.built_ok is True
+    assert ctx.smoked_ok is False and ctx.replayed_ok is False
+
+
+def test_mark_best_is_rejected_as_an_op_until_earned(tmp_path):
+    """The closed enum grew by one op; an unearned mark_best is refused, not raised."""
+    r = handle_request({"op": "mark_best"}, _ctx(tmp_path))
+    assert r["ok"] is False and "refused" in r["error"]
+
+
+def test_seed_best_dir_seeds_from_the_previous_best(tmp_path):
+    import sandbox.broker as b
+    seed = tmp_path / "prev"
+    seed.mkdir()
+    (seed / "fuzzer").write_bytes(b"PREV")
+    ctx = _ctx(tmp_path)
+    ctx.out_dir = str(tmp_path / "out")
+    ctx.best_dir = str(tmp_path / "best")
+    ctx.best_seed_dir = str(seed)
+    b.seed_best_dir(ctx)
+    assert ctx.best_ready is True
+    assert (tmp_path / "best" / "fuzzer").read_bytes() == b"PREV"
+
+
+def test_seed_best_dir_with_no_seed_leaves_best_unset(tmp_path):
+    import sandbox.broker as b
+    ctx = _ctx(tmp_path)
+    ctx.best_dir = str(tmp_path / "best")      # no best_seed_dir
+    b.seed_best_dir(ctx)
+    assert ctx.best_ready is False and not (tmp_path / "best").exists()
+
+
+def test_capture_best_takes_the_first_build_only_when_unseeded(tmp_path):
+    import sandbox.broker as b
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "fuzzer").write_bytes(b"FIRST")
+    ctx = _ctx(tmp_path)
+    ctx.out_dir = str(out)
+    ctx.best_dir = str(tmp_path / "best")
+    b._capture_best(ctx)
+    assert ctx.best_ready is True
+    assert (tmp_path / "best" / "fuzzer").read_bytes() == b"FIRST"
+    # Once best is established, a later build does NOT silently replace it.
+    (out / "fuzzer").write_bytes(b"SECOND")
+    b._capture_best(ctx)
+    assert (tmp_path / "best" / "fuzzer").read_bytes() == b"FIRST"

@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from lib import cgroup_cpu
 from lib import cpu_ledger
 from sandbox import broker as broker_mod
 from sandbox import egress
@@ -65,6 +66,7 @@ AGENT_NETWORK = os.environ.get("SANDBOX_AGENT_NETWORK", "bench-agent-egress")
 SANDBOX_BUILD_CMD = f"{TOOLS_MOUNT}/fold-build"
 SANDBOX_SMOKE_CMD = f"{TOOLS_MOUNT}/fold-smoke"
 SANDBOX_REPLAY_CMD = f"{TOOLS_MOUNT}/fold-replay-time"
+SANDBOX_MARK_BEST_CMD = f"{TOOLS_MOUNT}/fold-mark-best"
 # Sequential on purpose: smoke consumes build artifacts, so running them in
 # parallel races. The old docker-based wrapper env carried the same warning.
 SANDBOX_VALIDATE_CMD = f"{SANDBOX_BUILD_CMD} && {SANDBOX_SMOKE_CMD}"
@@ -118,6 +120,12 @@ def build_sandbox_validation_env() -> dict[str, str]:
         "FUZZ_SOURCE_FOLDS_BUILD_COMMAND": SANDBOX_BUILD_CMD,
         "FUZZ_SOURCE_FOLDS_SMOKE_COMMAND": SANDBOX_SMOKE_CMD,
         "FUZZ_SOURCE_FOLDS_VALIDATE_COMMAND": SANDBOX_VALIDATE_CMD,
+        # The acceptance-gate timing and its mark-best step. fold-replay-time
+        # reports the current build's speedup against the kept best (seeded from
+        # the round's previous best); fold-mark-best records a winning build as the
+        # new best. The agent reaches both only through these broker clients.
+        "FUZZ_SOURCE_FOLDS_REPLAY_COMMAND": SANDBOX_REPLAY_CMD,
+        "FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND": SANDBOX_MARK_BEST_CMD,
     }
 
 
@@ -502,7 +510,7 @@ def run_sandboxed_optimizer(
     cpu: int = 0, timeout: int | None = None, audit_log: str = "",
     base_env: dict | None = None, harness: str = "", model: str = "",
     effort: str = "", ccache_dir: str = "", smoke_corpus_dir: str = "",
-    agent_cpus: str | None = None, source_guard=None,
+    best_seed_dir: str = "", agent_cpus: str | None = None, source_guard=None,
     sanitizer: str = "address", language: str = "c++",
     sanitizer_env: dict | None = None,
 ) -> dict:
@@ -560,11 +568,11 @@ def run_sandboxed_optimizer(
     if len(sock_path.encode()) > 100:                 # leave headroom under 108
         raise RuntimeError(f"broker socket path too long: {sock_path}")
 
-    # Drift-corrected replay timing: the broker snapshots the first built /out (the
-    # pristine round-start binary) here, then brackets every candidate replay against
-    # it so machine drift cancels. Off by setting FOLD_BRACKET_REPLAY=0.
-    bracket = os.environ.get("FOLD_BRACKET_REPLAY", "1") != "0"
-    baseline_ref_dir = str(session_dir / "baseline_ref") if bracket else ""
+    # Kept-best replay timing: the broker holds the current beat-this binary in a
+    # session-local dir and times every candidate against it side by side, so
+    # machine drift cancels within each pair. Seeded below from best_seed_dir (the
+    # round's previous best); with no seed the first successful build becomes best.
+    best_dir = str(session_dir / "best")
     # The round's ledger identity, read HERE on the round's own thread: the
     # broker serves from a new thread, which cannot see these thread-local tags.
     _tags = cpu_ledger.current_tags()
@@ -577,7 +585,7 @@ def run_sandboxed_optimizer(
         image=image, source_dir=source_dir, out_dir=out_dir,
         corpus_dir=corpus_dir, fuzz_target=fuzz_target, project=project,
         cpu=cpu, audit_log=audit_log or str(session_dir / "broker_audit.log"),
-        baseline_ref_dir=baseline_ref_dir,
+        best_dir=best_dir, best_seed_dir=best_seed_dir,
         # Host-side only: the trial's ccache (FuzzBench, verified targets).
         ccache_dir=ccache_dir,
         # Online rounds: the crash-filtered mutation sample `smoke` runs on.
@@ -591,6 +599,10 @@ def run_sandboxed_optimizer(
         sanitizer=sanitizer, language=language,
         sanitizer_env=dict(sanitizer_env or {}),
     )
+    # Seed the kept-best binary before the agent runs (online: the round's previous
+    # best), so the first fold-replay-time has something to beat and the agent need
+    # not build the untouched tree first. No seed -> the first build becomes best.
+    broker_mod.seed_best_dir(ctx)
 
     def _serve():
         try:
@@ -608,6 +620,33 @@ def run_sandboxed_optimizer(
     # Outcome of each teardown step, once tried: agent confirmed gone (bool),
     # broker containers still running after the stop (names).
     removal: dict = {"agent": None, "broker": None}
+    # The CPU the agent burns INSIDE its own container -- local gcc builds,
+    # differential drivers, timing loops -- goes through no broker and so was
+    # never charged; only the build/smoke/replay it asks the broker for were. A
+    # host-side sampler watches the agent's cgroup while it runs, because
+    # `docker run --rm` drops the cgroup the instant the container exits, before
+    # any read at teardown could reach it.
+    cpu_sampler: cgroup_cpu.CgroupCpuSampler | None = None
+    agent_cpu_recorded = False
+    run_t0: float | None = None
+
+    def _record_agent_cpu(wall_s: float) -> None:
+        """Charge the agent's in-container CPU to this round, once. counts=True:
+        it is work the online arm does that the baseline never pays for, the same
+        as the broker_* stages. None from the sampler -> a 0 row flagged
+        unavailable, never a fabricated number."""
+        nonlocal agent_cpu_recorded
+        if agent_cpu_recorded:
+            return
+        agent_cpu_recorded = True
+        measured = cpu_sampler.stop() if cpu_sampler is not None else None
+        cpu_ledger.record(
+            "agent_cpu", wall_s=round(wall_s, 3),
+            cores=round(measured / wall_s, 3) if measured and wall_s > 0 else 0.0,
+            core_s=measured if measured is not None else 0.0, counts=True,
+            project=project, trial_id=_tags["trial_id"], iter_n=_tags["iter"],
+            cpu_source="cgroup" if measured is not None else "unavailable",
+            agent_cpus=agent_cpus)
 
     def _teardown() -> None:
         """Agent first, then the broker (with any chown a stopped build skipped).
@@ -728,6 +767,8 @@ def run_sandboxed_optimizer(
                     project, agent_name)
         agent_live = True
         timed_out = False
+        cpu_sampler = cgroup_cpu.CgroupCpuSampler(agent_name).start()
+        run_t0 = time.monotonic()
         try:
             r = subprocess.run(
                 cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
@@ -735,6 +776,9 @@ def run_sandboxed_optimizer(
         except subprocess.TimeoutExpired:
             # Python killed the docker CLIENT; the container is still running.
             timed_out = True
+        # The sampler's last reading is taken while the container is still up;
+        # charge it before _teardown() removes the cgroup.
+        _record_agent_cpu(time.monotonic() - run_t0)
         # Gone before anything reads what it wrote. A client that returned says
         # nothing about the container either (killed, or lost the daemon).
         _teardown()
@@ -787,6 +831,12 @@ def run_sandboxed_optimizer(
         #
         # And the secret goes whatever the teardown does: a Ctrl-C during a
         # slow stop_session must not leave a year-long token in TMPDIR.
+        #
+        # Only reached unrecorded on an unexpected exception inside subprocess.run
+        # (a timeout is caught above): charge what the sampler saw and end its
+        # thread so it does not outlive the session.
+        if not agent_cpu_recorded and cpu_sampler is not None:
+            _record_agent_cpu((time.monotonic() - run_t0) if run_t0 else 0.0)
         try:
             _teardown()
         finally:

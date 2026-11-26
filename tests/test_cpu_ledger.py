@@ -52,6 +52,38 @@ def test_uncounted_stage_contributes_zero_core_seconds(tmp_path):
     assert row["wall_s"] == 3600.0
 
 
+def test_measured_core_s_overrides_cores_times_wall(tmp_path):
+    """A build that read its own cgroup charges the MEASURED cost, not the
+    38-cores-x-wall upper bound that billed idle cores."""
+    cpu_ledger.set_ledger_path(tmp_path / "l.jsonl")
+    cpu_ledger.record("ccache_template_build", wall_s=1479.0, cores=38,
+                      core_s=15480.0, cpu_source="cgroup")
+    row = _rows(tmp_path / "l.jsonl")[0]
+    assert row["core_s"] == 15480.0                 # ~4.3 core-h, not 15.7
+    assert row["cores"] == 38 and row["wall_s"] == 1479.0   # nominal width kept
+    assert row["cpu_source"] == "cgroup"
+
+
+def test_measured_core_s_is_ignored_for_an_uncounted_stage(tmp_path):
+    cpu_ledger.set_ledger_path(tmp_path / "l.jsonl")
+    cpu_ledger.record("baseline_afl_build", wall_s=100.0, cores=38,
+                      core_s=1234.0, counts=False)
+    assert _rows(tmp_path / "l.jsonl")[0]["core_s"] == 0.0
+
+
+def test_timed_passes_measured_core_s_through_info(tmp_path):
+    """The block learns the cgroup cost only after the work runs; it sets
+    info["measured_core_s"], which becomes the row's core_s, not a stray field."""
+    cpu_ledger.set_ledger_path(tmp_path / "l.jsonl")
+    with cpu_ledger.timed("ccache_template_build", cores=38) as info:
+        info["measured_core_s"] = 4300.0
+        info["cpu_source"] = "cgroup"
+    row = _rows(tmp_path / "l.jsonl")[0]
+    assert row["core_s"] == 4300.0
+    assert row["cpu_source"] == "cgroup"
+    assert "measured_core_s" not in row
+
+
 # --- the context manager ----------------------------------------------------
 def test_timed_records_extras_added_by_the_caller(tmp_path):
     cpu_ledger.set_ledger_path(tmp_path / "l.jsonl")

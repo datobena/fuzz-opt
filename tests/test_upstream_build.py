@@ -155,6 +155,30 @@ def test_staged_compile_command_copies_the_read_only_tree_in():
         pb._staged_compile_command("a b")
 
 
+def test_staged_compile_command_cpu_stat_drops_exec_and_reads_the_cgroup():
+    """For CPU accounting the exec is dropped (a read must run after compile),
+    the whole command is wrapped to report cgroup usage, and the compile's exit
+    status is preserved."""
+    from lib import cgroup_cpu
+    s = pb._staged_compile_command("libssh", cpu_stat=True)
+    assert s.startswith(
+        "wd=$(pwd) && rm -rf /src/libssh && cp -a /staging/libssh /src/libssh"
+        ' && cd "$wd" && compile;')
+    assert "exec compile" not in s
+    assert cgroup_cpu.BUILD_CPU_MARKER in s and s.endswith("exit $__fold_rc")
+
+
+def test_upstream_compile_args_cpu_stat_wraps_the_staged_command(tmp_path):
+    from lib import cgroup_cpu
+    args = pb.upstream_compile_args(
+        image="bench-upstream/libssh", source_dir=str(tmp_path / "s"),
+        out_dir=str(tmp_path / "o"), project="libssh", sanitizer="address",
+        language="c++", cpu_stat=True)
+    assert args[-3] == "bash" and args[-2] == "-c"
+    assert cgroup_cpu.BUILD_CPU_MARKER in args[-1]
+    assert "exec compile" not in args[-1]
+
+
 def test_upstream_compile_args_without_source_compiles_the_image_tree(tmp_path):
     args = pb.upstream_compile_args(image="bench-upstream/libssh", source_dir=None,
                                     out_dir=str(tmp_path / "o"), project="libssh",

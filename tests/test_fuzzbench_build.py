@@ -132,6 +132,29 @@ def test_harness_and_broker_build_the_same_way():
     assert broker == harness
 
 
+def test_cpu_accounting_appends_a_cgroup_read_without_changing_the_build():
+    """The multi-core setup build runs fb_build.sh identically, then reports its
+    own cgroup CPU usage so the ledger can charge actual core-seconds. The marker
+    read writes nothing to /out, so the binary is byte-identical."""
+    from lib import cgroup_cpu
+    img = "fb-aflpp/mruby_mruby_fuzzer_8c8bbd"
+    cmd = build_prework_rebuild_command(image=img, source_dir="/x/src/mruby",
+                                        out_dir="/x/out", project="mruby", cpu=7,
+                                        cpu_accounting=True)
+    # Entrypoint stays /bin/bash; the script is run the same way, under -c so the
+    # cgroup read can follow it.
+    assert cmd[cmd.index("--entrypoint") + 1] == "/bin/bash"
+    assert cmd[-2] == "-c"
+    assert cmd[-1].startswith("bash /fold/fb_build.sh;")
+    assert cgroup_cpu.BUILD_CPU_MARKER in cmd[-1]
+    assert "/sys/fs/cgroup/cpu.stat" in cmd[-1]
+    # The mounts (what is built) are unchanged from the default command.
+    plain = build_prework_rebuild_command(image=img, source_dir="/x/src/mruby",
+                                          out_dir="/x/out", project="mruby", cpu=7)
+    mounts = lambda c: [c[i + 1] for i, a in enumerate(c) if a == "-v"]
+    assert mounts(cmd) == mounts(plain)
+
+
 def test_fuzzbench_rebuild_never_touches_host_tree(tmp_path, monkeypatch):
     """No artifact cleaning or chown of the source tree; out dir is restored."""
     import prework.prework_build as pb

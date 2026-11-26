@@ -215,7 +215,10 @@ Optional environment:
 - `FUZZ_SOURCE_FOLDS_BUILD_TIMEOUT`, `FUZZ_SOURCE_FOLDS_SMOKE_RUNS`, `FUZZ_SOURCE_FOLDS_SMOKE_SEED`,
   `FUZZ_SOURCE_FOLDS_RUN_TIMEOUT`
 - `FUZZ_SOURCE_FOLDS_VALIDATION_MODE`, `FUZZ_SOURCE_FOLDS_VALIDATE_COMMAND`,
-  `FUZZ_SOURCE_FOLDS_BUILD_COMMAND`, `FUZZ_SOURCE_FOLDS_SMOKE_COMMAND`, `FUZZ_SOURCE_FOLDS_WORK_DIR`
+  `FUZZ_SOURCE_FOLDS_BUILD_COMMAND`, `FUZZ_SOURCE_FOLDS_SMOKE_COMMAND`,
+  `FUZZ_SOURCE_FOLDS_REPLAY_COMMAND` (acceptance-gate timing vs the kept best),
+  `FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND` (record the current build as the new best),
+  `FUZZ_SOURCE_FOLDS_WORK_DIR`
 
 Harness-only — they configure how the harness builds the corpus and profile before you start.
 You may see them; never act on them (no corpus building, no fuzzing, no profiling):
@@ -372,10 +375,18 @@ Persist a small `current_profile.json` recording the artifact dir plus the top `
 
 ### 6. Anchor the baseline replay time (once)
 
-1. Run `scripts/replay_timing.py` on the fixed corpus for the **baseline binary** to record
-   `baseline_median`. Use `--repeats` from `FUZZ_SOURCE_FOLDS_REPLAY_REPEATS` (default `3`) and
-   `--cpu` from `FUZZ_SOURCE_FOLDS_PROFILE_CPU`.
-2. Set `previous_best = baseline_median`. This is the value the first cycle must beat.
+The acceptance gate compares every candidate against a kept **best** binary, timed side by side on
+the same pass. The best starts as the round-start binary (online: the previous round's best), so you
+do **not** build or time the untouched tree first.
+
+1. With a wrapper-provided replay command (`FUZZ_SOURCE_FOLDS_REPLAY_COMMAND`, e.g. `fold-replay-time`
+   in the sandbox): the host has already seeded the best, and the command reports `speedup_vs_best`
+   for the current build measured now — there is no separate baseline-anchoring step. Skip to
+   iterating.
+2. Otherwise (helper-path fallback): run `scripts/replay_timing.py` on the fixed corpus for the
+   **baseline binary** to record `baseline_median`, and set `previous_best = baseline_median` — the
+   value the first cycle must beat. Use `--repeats` from `FUZZ_SOURCE_FOLDS_REPLAY_REPEATS`
+   (default `3`) and `--cpu` from `FUZZ_SOURCE_FOLDS_PROFILE_CPU`.
 
 ### 7. Iterate the hotspots (bounded implementation variants per hypothesis)
 
@@ -399,14 +410,22 @@ For each variant:
    no `--run-fuzzer`). A build or smoke failure rejects this implementation. Diagnose the error
    and repair it within the revision budget, or restore the previous-best source state. Never
    retain a crashing or contract-violating variant while exploring another implementation.
-4. **Acceptance gate (vs previous best).** First confirm the fold passed the provenance audit and is
+4. **Acceptance gate (vs the kept best).** First confirm the fold passed the provenance audit and is
    Category 1, 2, or 3 — the timing gate runs only on contract-compliant folds and cannot rescue one
-   that fails the audit. Then run `replay_timing.py` on the fixed corpus for the optimized `/out`
-   (`FUZZ_SOURCE_FOLDS_OUT_DIR`). Keep the fold only if `optimized_median` is measurably below
-   `previous_best` — past run-to-run noise, roughly 1–2% or the observed jitter, whichever is larger.
-   On keep, set `previous_best = optimized_median`. On no improvement, revert this cycle and leave
-   `previous_best` unchanged. Do not gate on coverage — but a coverage drop on an input-dependent
-   path means the fold was not contract-compliant, so revert it and record why.
+   that fails the audit. Then time the current build:
+   - With `FUZZ_SOURCE_FOLDS_REPLAY_COMMAND` (sandbox: `fold-replay-time`): it replays the current
+     `/out` and the kept best side by side and reports `speedup_vs_best`. Keep the fold only if
+     `speedup_vs_best` is measurably above 1.0 — past run-to-run noise, roughly 1–2% or the observed
+     jitter, whichever is larger. On keep, run `FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND` (sandbox:
+     `fold-mark-best`) to record this build as the new best; on no improvement, revert this cycle and
+     do **not** mark.
+   - Otherwise (helper-path fallback): run `replay_timing.py` on the fixed corpus for the optimized
+     `/out` (`FUZZ_SOURCE_FOLDS_OUT_DIR`). Keep the fold only if `optimized_median` is measurably
+     below `previous_best` by the same margin; on keep set `previous_best = optimized_median`, else
+     revert this cycle and leave `previous_best` unchanged.
+
+   Do not gate on coverage — but a coverage drop on an input-dependent path means the fold was not
+   contract-compliant, so revert it and record why.
 5. **Diagnose before abandoning the hypothesis.** A disappointing replay measures this concrete
    implementation; it does not by itself disprove the proposed optimization mechanism. Record:
    - **measurement uncertainty:** the apparent delta is within observed jitter or timing failed.
@@ -426,7 +445,9 @@ For each variant:
    it was not tested; do not report them as disproved. Preserve every earlier accepted fold when
    restoring a variant, using a fresh previous-best backup for each cycle (also in a throwaway
    repo: do not restore the round-start snapshot over accepted work). A successful variant may
-   be refined within the same budget, but every revision must beat the new `previous_best`.
+   be refined within the same budget, but every revision must beat the current kept best
+   (`speedup_vs_best` above the noise margin, then marked), or the new `previous_best` on the
+   helper path.
 7. **Never re-profile**, change the fixed corpus, loosen safety/scope rules, or lower the timing
    threshold to rescue a hypothesis. Continue using the same single profile.
 
@@ -486,7 +507,8 @@ Report:
 3. **headline cumulative speedup** — `baseline_median`, `final_optimized_median`, and
    `cumulative_speedup = baseline_median / final_optimized_median` as a multiplier and a percent
 4. **per-variant table** — hypothesis/variant IDs, hotspot, intended cost removed, kept or
-   reverted, `previous_best → this_median`, delta, diagnosis, and revision rationale
+   reverted, `speedup_vs_best` (or `previous_best → this_median` on the helper path), delta,
+   diagnosis, and revision rationale
 5. **changed files** — with each applied candidate's Category (1/2/3) and risk label (`Safe`,
    `Safe*`, `Aggressive`)
 6. **hypothesis outcomes** — distinguish implementation unsuccessful, hypothesis exhausted,

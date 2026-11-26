@@ -44,7 +44,12 @@ def main(payload: dict) -> int:
     if reply.get("log"):
         print(reply["log"])
     if "seconds" in reply:
-        print(f"replay_seconds={reply['seconds']:.4f} repeats={reply['repeats']}")
+        line = f"replay_seconds={reply['seconds']:.4f} repeats={reply.get('repeats')}"
+        svb = reply.get("speedup_vs_best")
+        if svb is not None:
+            line += (f" speedup_vs_best={svb:.4f} "
+                     f"best_seconds={reply.get('best_seconds', 0.0):.4f}")
+        print(line)
     if not reply.get("ok"):
         if reply.get("error"):
             print(f"error: {reply['error']}", file=sys.stderr)

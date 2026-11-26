@@ -53,9 +53,12 @@ def test_default_context_keeps_todays_export_strings(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path)
     assert (ctx.sanitizer, ctx.language, ctx.sanitizer_env) == ("address", "c++", {})
     replay = broker._replay_command(ctx)[-1]
+    # The export strings are unchanged; afl-showmap is now wrapped in an
+    # in-container timer (s=$(date ...)) between the exports and the command.
     assert replay.startswith(
         "export AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 "
-        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 " + DEFAULT_EXPORTS + "/out/afl-showmap -C ")
+        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 " + DEFAULT_EXPORTS
+        + "s=$(date +%s%N); /out/afl-showmap -C ")
     scan = broker._crash_scan_command(ctx, ctx.out_dir, ctx.corpus_dir)[-1]
     assert ("AFL_CMIN_CRASHES_ONLY=1 " + DEFAULT_EXPORTS + "/out/afl-showmap -q -Z") in scan
     assert _smoke_cmd(ctx, monkeypatch).startswith(
@@ -267,7 +270,10 @@ def _measured_cmds(monkeypatch, tmp_path, **kw):
 
     def fake_run(cmd, **k):
         seen.append(cmd)
-        return types.SimpleNamespace(returncode=0, stdout="Captured 1 tuples", stderr="")
+        # Coverage report plus the in-container timing marker (stderr, like the
+        # real afl-showmap wrapper) so measure_binary returns rather than raises.
+        return types.SimpleNamespace(returncode=0, stdout="Captured 1 tuples",
+                                     stderr="__REPLAY_NS__ 1000000\n")
     monkeypatch.setattr(afl_replay.subprocess, "run", fake_run)
     (tmp_path / "c").mkdir(exist_ok=True)
     afl_replay.measure_binary(out_dir=tmp_path / "o", corpus_dir=tmp_path / "c",

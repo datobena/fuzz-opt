@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Keep the current build as the new best to beat. Output is scrubbed.
+
+Call this only after a successful fold-build, a clean fold-smoke, and a
+fold-replay-time whose speedup_vs_best cleared the noise margin -- in that order,
+with no build since. The broker refuses it otherwise.
+"""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _client import main
+raise SystemExit(main({"op": "mark_best"}))

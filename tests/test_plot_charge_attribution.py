@@ -135,7 +135,7 @@ def test_audit_log_places_broker_rows_exactly_where_one_session_fits():
         # trial 0's build: its audit entry 2 s before the row closes
         # (restore_ownership runs after the audit write).
         _row("broker_build", T0 + 20, T0 + 80.4, 60.0),
-        # trial 1's replay: two passes, closed by the bracket entry.
+        # trial 1's replay: two best-vs-candidate passes, the last closing the row.
         _row("broker_replay", T0 + 30, T0 + 90.2, 60.0, ),
         # Both sessions close a smoke in the same second: ambiguous -> split.
         _row("broker_smoke", T0 + 100, T0 + 110.1, 10.0),
@@ -143,7 +143,7 @@ def test_audit_log_places_broker_rows_exactly_where_one_session_fits():
         _row("broker_smoke", T0 + 200, T0 + 210.0, 4.0),
     ]
     audit = _audit((0, 1, "build", T0 + 78), (1, 1, "replay", T0 + 60),
-                   (1, 1, "replay", T0 + 90), (1, 1, "replay-bracket", T0 + 90),
+                   (1, 1, "replay", T0 + 90),
                    (0, 1, "smoke", T0 + 110), (1, 1, "smoke", T0 + 110))
     att = P.attribute_ledger(rows, optimizers=[0, 1],
                              finishes={0: {1: T0 + 400}, 1: {1: T0 + 400}},

@@ -32,6 +32,18 @@ def test_validate_runs_build_then_smoke_sequentially():
     assert SANDBOX_VALIDATE_CMD == f"{SANDBOX_BUILD_CMD} && {SANDBOX_SMOKE_CMD}"
 
 
+def test_replay_and_mark_best_are_broker_clients_too():
+    """The acceptance gate and its mark-best step reach the broker the same way:
+    /work/bin clients, never docker, so the agent can run neither against docker."""
+    env = build_sandbox_validation_env()
+    for key in ("FUZZ_SOURCE_FOLDS_REPLAY_COMMAND",
+                "FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND"):
+        assert "docker" not in env[key]
+        assert env[key].startswith("/work/bin/")
+    assert env["FUZZ_SOURCE_FOLDS_REPLAY_COMMAND"].endswith("/fold-replay-time")
+    assert env["FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND"].endswith("/fold-mark-best")
+
+
 def test_validation_env_declares_wrapper_mode():
     env = build_sandbox_validation_env()
     assert env["FUZZ_SOURCE_FOLDS_VALIDATION_MODE"] == "wrapper"
@@ -289,6 +301,66 @@ def test_session_uses_the_cpuset_it_is_given(monkeypatch, tmp_path, pertrial_lay
     _run_session(s, tmp_path, agent_cpus="36-39")
     cmd = seen["cmd"]
     assert cmd[cmd.index("--cpuset-cpus") + 1] == "36-39"
+
+
+class _FakeSampler:
+    """Stands in for CgroupCpuSampler: records the container it watched and hands
+    back a fixed core-second reading at stop()."""
+    last_container = None
+
+    def __init__(self, container, **_k):
+        _FakeSampler.last_container = container
+
+    def start(self):
+        return self
+
+    def stop(self):
+        return 123.5
+
+
+def _ledger_rows(path):
+    import json
+    return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+
+
+def test_session_charges_the_agents_in_container_cpu(monkeypatch, tmp_path, pertrial_layout):
+    """The agent's own cgroup CPU is sampled and charged as a counted agent_cpu
+    row -- work the online arm does that the baseline never pays for."""
+    from lib import cpu_ledger
+    s, seen = _stub_session(monkeypatch, tmp_path)
+    monkeypatch.setattr(s.cgroup_cpu, "CgroupCpuSampler", _FakeSampler)
+    ledger = tmp_path / "ledger.jsonl"
+    monkeypatch.setenv(cpu_ledger.LEDGER_ENV, str(ledger))
+    _run_session(s, tmp_path, agent_cpus="36-39")
+
+    rows = [r for r in _ledger_rows(ledger) if r["stage"] == "agent_cpu"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["core_s"] == 123.5 and row["counts"] is True
+    assert row["cpu_source"] == "cgroup"
+    # It watched the agent container, not the broker's.
+    assert _FakeSampler.last_container.startswith("agent-")
+
+
+def test_session_agent_cpu_row_is_unavailable_when_nothing_was_sampled(
+    monkeypatch, tmp_path, pertrial_layout,
+):
+    """No reading (cgroup gone before the first poll) -> a 0 row flagged
+    unavailable, never a fabricated core-second count."""
+    from lib import cpu_ledger
+
+    class _Empty(_FakeSampler):
+        def stop(self):
+            return None
+
+    s, seen = _stub_session(monkeypatch, tmp_path)
+    monkeypatch.setattr(s.cgroup_cpu, "CgroupCpuSampler", _Empty)
+    ledger = tmp_path / "ledger.jsonl"
+    monkeypatch.setenv(cpu_ledger.LEDGER_ENV, str(ledger))
+    _run_session(s, tmp_path, agent_cpus="36-39")
+
+    row = [r for r in _ledger_rows(ledger) if r["stage"] == "agent_cpu"][0]
+    assert row["core_s"] == 0.0 and row["cpu_source"] == "unavailable"
 
 
 def test_session_refuses_to_launch_unpinned(monkeypatch, tmp_path, pertrial_layout):

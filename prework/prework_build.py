@@ -357,7 +357,8 @@ def _vcs_mount_args(vcs_dir: str | Path, project: str) -> list[str]:
 def _staged_compile_command(project: str, git_rels: list[str] | tuple[str, ...] = (), *,
                             src_root: str = "/src", staging: str = _STAGING,
                             vcs_staging: str = _VCS_STAGING,
-                            ccache_statslog: str | None = None) -> str:
+                            ccache_statslog: str | None = None,
+                            cpu_stat: bool = False) -> str:
     """The bash command of a staged upstream compile: a fresh copy of the
     read-only tree (and of each preserved .git, ``git_rels`` relative to the
     project root) at $SRC/<project>, then OSS-Fuzz's `compile`.
@@ -376,6 +377,12 @@ def _staged_compile_command(project: str, git_rels: list[str] | tuple[str, ...] 
     stats are per build and land in the build log; the compile's exit status
     is the command's (`exec compile` cannot have a tail). Without it the
     command ends in `exec compile`, as before.
+
+    ``cpu_stat`` (the multi-core setup builds, lib/cgroup_cpu.py): the whole
+    command is wrapped so the container reports its own cgroup CPU usage after
+    the build, for actual-core-second accounting. ``exec compile`` becomes a
+    plain ``compile`` so the read runs after it, the compile's exit status is
+    preserved, and nothing is written to /out -- the binary is byte-identical.
     """
     q = shlex.quote
     src = f"{q(src_root)}/{q(project)}"
@@ -388,17 +395,24 @@ def _staged_compile_command(project: str, git_rels: list[str] | tuple[str, ...] 
         parts += [f"rm -rf {dst}", f"cp -a {q(vcs_staging)}/{q(project)}/{q(rel)} {dst}"]
     parts.append('cd "$wd"')
     if ccache_statslog is None:
-        parts.append("exec compile")
+        # exec hands compile's exit status straight back; drop it when a CPU-stat
+        # read has to run after the compile (cpu_stat_build_wrapper keeps the rc).
+        parts.append("compile" if cpu_stat else "exec compile")
     else:
         parts += [f"{{ rm -f {q(ccache_statslog)}; ccache -z || true; }}",
                   "compile", "{ ccache --show-stats || true; }"]
-    return " && ".join(parts)
+    command = " && ".join(parts)
+    if cpu_stat:
+        from lib import cgroup_cpu
+        command = cgroup_cpu.cpu_stat_build_wrapper(command)
+    return command
 
 
 def upstream_compile_args(*, image: str, source_dir: str | None, out_dir: str,
                           project: str, sanitizer: str, language: str,
                           vcs_dir: str | Path | None = None,
-                          ccache_dir: str | None = None) -> list[str]:
+                          ccache_dir: str | None = None,
+                          cpu_stat: bool = False) -> list[str]:
     """Everything of an upstream `docker run ... compile` after the resource flags.
 
     OSS-Fuzz's own compile env for the afl engine, nothing more: no FUZZER_LIB /
@@ -448,7 +462,7 @@ def upstream_compile_args(*, image: str, source_dir: str | None, out_dir: str,
         args += _vcs_mount_args(vcs_dir, project)
         git_rels = [rel for _, rel in _vcs_git_dirs(vcs_dir, project)]
     args += [image, "bash", "-c", _staged_compile_command(
-        project, git_rels, ccache_statslog=statslog)]
+        project, git_rels, ccache_statslog=statslog, cpu_stat=cpu_stat)]
     return args
 
 
@@ -456,6 +470,7 @@ def build_prework_rebuild_command(
     *, image: str, source_dir: str, out_dir: str, project: str,
     cpu: int | str | None = None, ccache_dir: str | None = None,
     sanitizer: str = "address", language: str = "c++",
+    cpu_accounting: bool = False,
 ) -> list[str]:
     """`docker run <prework image> compile` of the modified source.
 
@@ -474,11 +489,17 @@ def build_prework_rebuild_command(
     source is mounted read-only and copied over $SRC/<project> inside the
     container, so the host tree is never written; ``sanitizer`` and
     ``language`` apply to those only.
+
+    ``cpu_accounting`` (the multi-core setup builds): the FuzzBench and upstream
+    commands append an in-container read of the cgroup's CPU usage so the ledger
+    charges actual core-seconds, not cores x wall (lib/cgroup_cpu.py). ARVO's
+    bare-``compile`` entrypoint has no shell to carry the read, so it is left as
+    is and the caller falls back to the cores-x-wall estimate.
     """
     if is_fuzzbench_image(image):
         return fuzzbench_build_command(
             image=image, source_dir=source_dir, out_dir=out_dir, cpu=cpu,
-            ccache_dir=ccache_dir)
+            ccache_dir=ccache_dir, cpu_stat=cpu_accounting)
     if ccache_dir and not is_upstream_image(image):
         raise ValueError(
             "ccache_dir is only supported for FuzzBench-parity and upstream images")
@@ -490,7 +511,8 @@ def build_prework_rebuild_command(
                                      out_dir=out_dir, project=project,
                                      sanitizer=sanitizer, language=language,
                                      vcs_dir=vcs_dir_for(source_dir),
-                                     ccache_dir=ccache_dir)
+                                     ccache_dir=ccache_dir,
+                                     cpu_stat=cpu_accounting)
         return cmd
     # Env (incl. the -O override), denylist and mounts are arvo_compile_args, the
     # SAME list the broker builds the agent's candidates with.
@@ -502,13 +524,17 @@ def build_prework_rebuild_command(
 def rebuild_with_prework_image(
     *, entry: dict, source_dir: str, out_dir: str, cpu: int | str | None = None,
     capture_log: bool = False, timeout: int = BUILD_TIMEOUT_SECS,
-    ccache_dir: str | None = None,
+    ccache_dir: str | None = None, cpu_accounting: bool = False,
 ) -> bool | tuple[bool, str]:
     """Rebuild the target from a modified tree. Mirrors the old n132 signature.
 
     ``ccache_dir``: FuzzBench targets (a per-trial cache for the main and cmplog
     builds, prework/fb_ccache.py) and upstream targets (see upstream_compile_args).
     Never pass one for a baseline/reference build. ARVO rejects it.
+
+    ``cpu_accounting`` makes the build report its own cgroup CPU usage (FuzzBench
+    and upstream only), so the caller can charge actual core-seconds instead of
+    cores x wall; the marker lands in the returned log (lib/cgroup_cpu.py).
     """
     image = prework_image_for(entry)
     project = entry["project"]
@@ -516,7 +542,8 @@ def rebuild_with_prework_image(
     if is_fuzzbench_image(image):
         return _rebuild_fuzzbench(image=image, project=project, source_dir=source_dir,
                                   out_dir=out_dir, cpu=cpu, capture_log=capture_log,
-                                  timeout=timeout, ccache_dir=ccache_dir)
+                                  timeout=timeout, ccache_dir=ccache_dir,
+                                  cpu_accounting=cpu_accounting)
     if ccache_dir and not is_upstream_image(image):
         raise ValueError("ccache_dir is only supported for FuzzBench and upstream targets")
     if ccache_dir:
@@ -538,7 +565,7 @@ def rebuild_with_prework_image(
         image=image, source_dir=source_dir, out_dir=out_dir,
         project=project, cpu=cpu,
         sanitizer=sanitizer_of(entry), language=language_of(entry),
-        ccache_dir=ccache_dir,
+        ccache_dir=ccache_dir, cpu_accounting=cpu_accounting,
     )
     logger.info("Rebuilding %s in %s", project, image)
     # An upstream ccache dir is written by root-in-container too (cache + statslog).
@@ -569,6 +596,7 @@ def rebuild_with_prework_image(
 def _rebuild_fuzzbench(
     *, image: str, project: str, source_dir: str, out_dir: str, cpu: int | str | None,
     capture_log: bool, timeout: int, ccache_dir: str | None = None,
+    cpu_accounting: bool = False,
 ) -> bool | tuple[bool, str]:
     """FuzzBench-parity rebuild. The source is mounted read-only and copied inside
     the container, so the host tree is never written: no artifact cleaning before,
@@ -579,7 +607,7 @@ def _rebuild_fuzzbench(
         Path(ccache_dir).mkdir(parents=True, exist_ok=True)
     cmd = build_prework_rebuild_command(
         image=image, source_dir=source_dir, out_dir=out_dir, project=project, cpu=cpu,
-        ccache_dir=ccache_dir,
+        ccache_dir=ccache_dir, cpu_accounting=cpu_accounting,
     )
     owned = [out_dir] + ([ccache_dir] if ccache_dir else [])
     logger.info("Rebuilding %s in %s (FuzzBench aflplusplus build%s)", project, image,

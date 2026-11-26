@@ -66,7 +66,8 @@ def test_a_real_coverage_report_is_timed(monkeypatch, tmp_path):
         stdout = ("[+] Captured 3064 tuples (map size 53291) in '/dev/null'.\n"
                   "[+] A coverage of 3064 edges were achieved out of 53312 "
                   "(5.75%) with 5904 input files.")
-        stderr = ""
+        # The in-container timer marker, on stderr like the real wrapper.
+        stderr = "__REPLAY_NS__ 123456000\n"
 
     monkeypatch.setattr(afl_replay.subprocess, "run", lambda *a, **k: R())
     (tmp_path / "u").write_bytes(b"x")

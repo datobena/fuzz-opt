@@ -19,8 +19,12 @@ _REPORT = ("[+] Captured 3064 tuples (map size 53291) in '/dev/null'.\n"
 
 
 class _Result:
-    def __init__(self, rc, out=_REPORT):
-        self.returncode, self.stdout, self.stderr = rc, out, ""
+    def __init__(self, rc, out=_REPORT, ns=211844000):
+        self.returncode, self.stdout = rc, out
+        # The in-container timer marker lands on stderr, like the real afl-showmap
+        # wrapper (_replay_command). ns=None omits it, to test the missing-marker
+        # failure.
+        self.stderr = f"__REPLAY_NS__ {ns}\n" if ns is not None else ""
 
 
 @pytest.fixture
@@ -100,3 +104,60 @@ def test_libfuzzer_only_kwargs_are_accepted_and_ignored(corpus, tmp_path, monkey
         memory="4g", shm_size="2g", run_timeout=60, image="img",
         seed=1337, min_partial_units=500)
     assert r["runner"] == "afl-showmap"
+
+
+def test_median_time_is_the_in_container_marker_not_the_wall_clock(
+    corpus, tmp_path, monkeypatch,
+):
+    """The reported time is the ``__REPLAY_NS__`` marker measured inside the
+    container, not the outer ``docker run`` wall clock (which the instant fake
+    makes near-zero)."""
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kw: _Result(0, ns=250_000_000))   # 0.25s inside
+    r = afl_replay.measure_binary(
+        out_dir=tmp_path, corpus_dir=corpus, fuzz_target="t", cpu=1, repeats=2,
+        memory="4g", shm_size="2g", run_timeout=60, image="img")
+    assert r["median_time_s"] == 0.25
+    assert r["timer"] == "in-container"
+    assert r["times_s"] == [0.25, 0.25]
+    assert r["outer_times_s"] and max(r["outer_times_s"]) < 0.25
+
+
+def test_a_report_without_the_timing_marker_raises(corpus, tmp_path, monkeypatch):
+    """afl-showmap reported coverage but the in-container timer never printed:
+    fail loudly, never fall back to the outer wall clock."""
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _Result(0, ns=None))
+    with pytest.raises(RuntimeError, match="in-container timing marker"):
+        afl_replay.measure_binary(
+            out_dir=tmp_path, corpus_dir=corpus, fuzz_target="t", cpu=1,
+            repeats=1, memory="4g", shm_size="2g", run_timeout=60, image="img")
+
+
+def test_measure_pair_interleaved_alternates_order_and_reports_ratios(
+    corpus, tmp_path, monkeypatch,
+):
+    """The gate times baseline and optimized SIDE BY SIDE, alternating order per
+    pair, and reports per-pair baseline/optimized ratios from the inner timer."""
+    base_dir = tmp_path / "base"
+    opt_dir = tmp_path / "opt"
+    base_dir.mkdir()
+    opt_dir.mkdir()
+    order = []
+
+    def fake_run(cmd, **kw):
+        is_opt = str(opt_dir) in " ".join(cmd)
+        order.append("opt" if is_opt else "base")
+        # baseline 2.0s, optimized 1.0s -> per-pair ratio 2.0.
+        return _Result(0, ns=1_000_000_000 if is_opt else 2_000_000_000)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    pair = afl_replay.measure_pair_interleaved(
+        baseline_out_dir=base_dir, optimized_out_dir=opt_dir, corpus_dir=corpus,
+        fuzz_target="t", cpu=1, repeats=2, memory="4g", shm_size="2g",
+        run_timeout=60, image="img")
+    assert pair["pair_ratios"] == [2.0, 2.0]
+    assert pair["baseline"]["median_time_s"] == 2.0
+    assert pair["optimized"]["median_time_s"] == 1.0
+    assert pair["baseline"]["timer"] == "in-container"
+    # Pair 0 runs baseline then optimized; pair 1 flips the order.
+    assert order == ["base", "opt", "opt", "base"]

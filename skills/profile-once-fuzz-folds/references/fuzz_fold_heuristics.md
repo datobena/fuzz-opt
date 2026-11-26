@@ -555,7 +555,8 @@ For every accepted candidate, record:
    worst-case argument (adaptive threshold, or the bound on N and the cost at that bound)
 5. why the folded work is not itself the fuzz target
 6. chosen rewrite pattern
-7. expected speedup, and the measured `previous_best → this_median` once the gate has run
+7. expected speedup, and the measured `speedup_vs_best` (or `previous_best → this_median` on the
+   helper path) once the gate has run
 8. risk label
 9. validation result
 10. count of newly inserted functions and `inserted_funcs_annotated: N/N`, confirming each is named

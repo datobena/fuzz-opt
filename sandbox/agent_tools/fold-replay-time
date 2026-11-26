@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Time a deterministic replay of the fixed corpus on the current build.
+"""Time the current build against the kept best, side by side, on the fixed corpus.
 
-This is the acceptance measurement: keep a fold only if it beats the previous
-best. A disappointing result rejects this implementation, not its underlying
-optimization hypothesis. Usage: fold-replay-time [repeats]
+This is the acceptance measurement: it replays the candidate /out and the current
+best binary in alternating pairs and reports speedup_vs_best (best/candidate). Keep
+a fold only if speedup_vs_best clears the noise margin, then run fold-mark-best to
+record it as the new best. A disappointing result rejects this implementation, not
+its underlying optimization hypothesis. Usage: fold-replay-time [repeats]
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

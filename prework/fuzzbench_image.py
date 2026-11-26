@@ -95,7 +95,7 @@ def _stage_tag(fuzzbench_dir: str, stage: str) -> str:
 def fuzzbench_build_command(
     *, image: str, source_dir: str | None, out_dir: str, cpu: int | str | None = None,
     extra_docker_args: list[str] | tuple[str, ...] = (),
-    ccache_dir: str | None = None,
+    ccache_dir: str | None = None, cpu_stat: bool = False,
 ) -> list[str]:
     """`docker run` that builds /out exactly as FuzzBench's fuzzer_build would.
 
@@ -109,6 +109,12 @@ def fuzzbench_build_command(
     ``ccache_dir`` (optimized-arm rebuilds of a verified target only) is mounted
     read-write at /ccache together with the verified list; fb_build.sh then caches
     both builds (main and cmplog). None -> the command is exactly as before.
+
+    ``cpu_stat`` (the multi-core setup builds, lib/cgroup_cpu.py): after the build,
+    the container reports its own cgroup CPU usage so the ledger charges actual
+    core-seconds instead of cores x wall. It runs fb_build.sh identically and
+    writes nothing to /out, so the produced binary is byte-identical. Default
+    off -> the command is exactly as before.
     """
     cmd = ["docker", "run", "--rm"]
     if cpu is not None:
@@ -125,8 +131,13 @@ def fuzzbench_build_command(
         "-v", f"{FB_BUILD_SH}:/fold/fb_build.sh:ro",
         "-v", f"{Path(out_dir).absolute()}:/out",
         "--entrypoint", "/bin/bash",
-        image, "/fold/fb_build.sh",
+        image,
     ]
+    if cpu_stat:
+        from lib import cgroup_cpu
+        cmd += ["-c", cgroup_cpu.cpu_stat_build_wrapper("bash /fold/fb_build.sh")]
+    else:
+        cmd += ["/fold/fb_build.sh"]
     return cmd
 
 

@@ -68,6 +68,57 @@ def test_setup_build_multicore_then_one_core_retry(tmp_path, monkeypatch):
         (38, False, False), (1, True, True)]
 
 
+def test_setup_build_charges_measured_cgroup_cpu_not_cores_times_wall(tmp_path, monkeypatch):
+    """A 38-core build whose make tailed off to one compile is charged the CPU it
+    actually burned (from the container's cgroup), not 38 x wall."""
+    from lib import cgroup_cpu
+    ledger = _ledger(tmp_path, monkeypatch)
+
+    def fake(*, cpu, **k):
+        # The build container reports its own usage_usec: 4.3 core-hours.
+        return True, f"build output\n{cgroup_cpu.BUILD_CPU_MARKER} 15480000000\n"
+    monkeypatch.setattr(pb, "rebuild_with_prework_image", fake)
+    ok, _ = phase3_online._setup_build(
+        entry=FB_ENTRY, source_dir="/s", out_dir="/o", setup_cpus="2-39",
+        profile_cpu=2, stage="ccache_template_build")
+    assert ok
+    row = json.loads(ledger.read_text().splitlines()[0])
+    assert row["cores"] == 38                      # nominal width still on record
+    assert row["core_s"] == 15480.0                # measured ~4.3 core-h, not 38 x wall
+    assert row["cpu_source"] == "cgroup"
+
+
+def test_setup_build_falls_back_to_cores_times_wall_without_a_marker(tmp_path, monkeypatch):
+    """ARVO's bare `compile`, an older image, or a build killed early leaves no
+    marker: charge the cores-x-wall upper bound and say the row was estimated."""
+    ledger = _ledger(tmp_path, monkeypatch)
+
+    def fake(*, cpu, **k):
+        return True, "build output with no cpu marker"
+    monkeypatch.setattr(pb, "rebuild_with_prework_image", fake)
+    ok, _ = phase3_online._setup_build(
+        entry=FB_ENTRY, source_dir="/s", out_dir="/o", setup_cpus="2-39",
+        profile_cpu=2, stage="ccache_template_build")
+    assert ok
+    row = json.loads(ledger.read_text().splitlines()[0])
+    assert row["cpu_source"] == "estimated"
+    assert row["core_s"] == round(38 * row["wall_s"], 3)
+
+
+def test_setup_build_requests_cpu_accounting(tmp_path, monkeypatch):
+    """The build is asked to report its cgroup usage so the charge can be measured."""
+    _ledger(tmp_path, monkeypatch)
+    seen = {}
+
+    def fake(*, cpu, cpu_accounting=False, **k):
+        seen["cpu_accounting"] = cpu_accounting
+        return True, ""
+    monkeypatch.setattr(pb, "rebuild_with_prework_image", fake)
+    phase3_online._setup_build(entry=FB_ENTRY, source_dir="/s", out_dir="/o",
+                               setup_cpus=2, profile_cpu=2, stage="x")
+    assert seen["cpu_accounting"] is True
+
+
 def test_setup_build_no_retry_on_success_timeout_or_same_core(monkeypatch):
     calls = []
 

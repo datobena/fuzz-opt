@@ -66,6 +66,11 @@ ENV_ALLOWLIST: tuple[str, ...] = (
     "FUZZ_SOURCE_FOLDS_BUILD_COMMAND",
     "FUZZ_SOURCE_FOLDS_SMOKE_COMMAND",
     "FUZZ_SOURCE_FOLDS_VALIDATE_COMMAND",
+    # The acceptance-gate timing against the kept best, and the step that records
+    # a winning build as the new best. Broker clients under /work/bin too, so the
+    # agent can never reach docker through them.
+    "FUZZ_SOURCE_FOLDS_REPLAY_COMMAND",
+    "FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND",
 )
 
 # Where each allowlisted path variable is remapped inside the sandbox.

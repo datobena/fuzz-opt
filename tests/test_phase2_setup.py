@@ -308,6 +308,37 @@ def test_run_replay_speedup_freezes_snapshot_and_compares(monkeypatch, tmp_path)
     ]
 
 
+def test_run_replay_speedup_afl_path_uses_interleaved_pairs(monkeypatch, tmp_path):
+    """With an image and no measure_fn, the gate times the two builds as
+    interleaved pairs and takes the median of the per-pair ratios."""
+    diff_dir = tmp_path / "diff"
+    fixed = phase2_setup._phase2_fixed_corpus_dir(diff_dir)
+    fixed.mkdir(parents=True)
+    (fixed / "u0").write_text("a")
+    (tmp_path / "exp").mkdir()
+
+    from lib import afl_replay
+    seen = {}
+
+    def fake_pair(**kw):
+        seen.update(kw)
+        base = {"median_time_s": 10.0, "executed_units": 1, "partial": False}
+        opt = {"median_time_s": 4.0, "executed_units": 1, "partial": False}
+        return {"baseline": base, "optimized": opt, "pair_ratios": [2.4, 2.6]}
+
+    monkeypatch.setattr(afl_replay, "measure_pair_interleaved", fake_pair)
+    r = phase2_setup.run_replay_speedup(
+        diff_output_dir=diff_dir, baseline_bin_dir=tmp_path / "b",
+        optimized_bin_dir=tmp_path / "o", fuzz_target="t",
+        experiment_dir=tmp_path / "exp", profile_cpu=2, repeats=2,
+        image="bench-aflpp/x-arvo-1")
+    assert r["replay_speedup"] == 2.5                 # median([2.4, 2.6])
+    assert r["pair_ratios"] == [2.4, 2.6]
+    assert r["partial"] is False
+    assert seen["baseline_out_dir"] == str(tmp_path / "b")
+    assert seen["optimized_out_dir"] == str(tmp_path / "o")
+
+
 def test_download_seed_corpus_falls_back_to_local_cache(monkeypatch, tmp_path):
     # No GCS (403), no build corpus, no local_id -> the local corpus cache
     # should be merged in as the seed source.
@@ -424,7 +455,8 @@ def test_optimizer_prompts_keep_bounded_variant_search_across_modes(
     assert "up to two meaningful revisions after the initial variant" in prompt
     assert "do not reset it on retries" in prompt
     assert "preserving earlier accepted changes" in prompt
-    assert "measurably faster than the previous best, beyond observed noise" in prompt
+    assert "measurably faster than the kept best" in prompt
+    assert "beyond observed noise" in prompt
     assert "Never repeat unchanged timing until it passes" in prompt
     assert "budget deferred" in prompt
     assert "never re-profile" in prompt.lower() or "Do not re-profile" in prompt

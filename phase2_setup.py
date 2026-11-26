@@ -23,6 +23,7 @@ import random
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -1799,6 +1800,8 @@ def run_replay_speedup(
     """
     if not fuzz_target:
         return None
+    afl_path = False
+    measure = None
     if measure_fn is not None:
         measure = measure_fn
     elif image:
@@ -1807,10 +1810,9 @@ def run_replay_speedup(
         # (see lib/afl_replay), and it is the AGENT's measurement contract that
         # matters here: the broker times folds with afl-showmap, so scoring them
         # with a different replay would judge the agent on a metric it never saw.
-        from lib import afl_replay
-        measure = functools.partial(
-            afl_replay.measure_binary, image=image,
-            **({"sanitizer_env": sanitizer_env} if sanitizer_env else {}))
+        # This path times the two builds as interleaved pairs (below) rather than
+        # one after the other, so machine drift cancels within each pair.
+        afl_path = True
     else:
         # No prework image named -> legacy libFuzzer path. Loaded OUTSIDE the
         # catch-all below, and logged at ERROR: every other failure here is a
@@ -1866,6 +1868,41 @@ def run_replay_speedup(
                 getattr(config, "PHASE2_REPLAY_MIN_PARTIAL_UNITS", 500)
             ),
         )
+        if afl_path:
+            # afl-showmap path: time baseline and optimized SIDE BY SIDE as
+            # interleaved pairs, and take the median of the per-pair ratios. Both
+            # builds replay the identical frozen snapshot each pair, so the ratio
+            # is valid even on a capped snapshot -- no rate-normalisation needed.
+            from lib import afl_replay
+            pair = afl_replay.measure_pair_interleaved(
+                baseline_out_dir=str(baseline_bin_dir),
+                optimized_out_dir=str(optimized_bin_dir),
+                image=image,
+                **({"sanitizer_env": sanitizer_env} if sanitizer_env else {}),
+                **common,
+            )
+            baseline = pair["baseline"]
+            optimized = pair["optimized"]
+            pair_ratios = pair["pair_ratios"]
+            # Feed the observed cost back so the NEXT round's cap is sized by what
+            # a pass actually took here, not by a proxy.
+            _record_replay_rate(experiment_dir, baseline.get("executed_units"),
+                                baseline.get("median_time_s"))
+            partial = bool(baseline.get("partial") or optimized.get("partial")
+                           or snapshot_capped)
+            speedup = (round(statistics.median(pair_ratios), 4)
+                       if pair_ratios else None)
+            return {
+                "replay_speedup": speedup,
+                "partial": partial,
+                "baseline": baseline,
+                "optimized": optimized,
+                "pair_ratios": pair_ratios,
+                "corpus_file_count": snapshot_count,
+                "corpus_source": ("given" if corpus_dir is not None
+                                  else "fixed" if source_corpus == fixed else "merged"),
+            }
+
         baseline = measure(out_dir=str(baseline_bin_dir), **common)
         optimized = measure(out_dir=str(optimized_bin_dir), **common)
 
@@ -2469,9 +2506,10 @@ _IMPLEMENTATION_SEARCH_POLICY = (
     "inside the optimization loop or attempt to optimize the final gate. "
     "A failed build, smoke test, or disappointing replay rejects the current "
     "implementation, not automatically its optimization hypothesis or hotspot. "
-    "Keep a variant only if it passes all safety checks and deterministic replay "
-    "on the fixed corpus is measurably faster than the previous best, beyond "
-    "observed noise; otherwise restore the previous-best source state, preserving "
+    "Keep a variant only if it passes all safety checks and its deterministic "
+    "replay on the fixed corpus is measurably faster than the kept best -- timed "
+    "side by side, beyond observed noise -- then record it as the new best; "
+    "otherwise restore the previous-best source state, preserving "
     "earlier accepted changes. Diagnose measurement uncertainty, implementation "
     "overhead, or insufficient opportunity using the existing profile and source. "
     "When a concrete diagnosis supports another implementation, try up to two "
@@ -2940,6 +2978,11 @@ def _invoke_agent_sandboxed(
         # Online rounds: the crash-filtered mutation sample `smoke` runs on.
         # Host-side only, like the ccache dir.
         smoke_corpus_dir=env.get("FUZZ_SOURCE_FOLDS_SMOKE_CORPUS_DIR", ""),
+        # Online rounds: seed the broker's kept-best binary from the round's
+        # previous best, so the agent's acceptance gate (fold-replay-time) compares
+        # against the SAME binary the host replay gate uses as baseline. Host-side
+        # only, like the smoke set -- a host path, never on the agent allowlist.
+        best_seed_dir=env.get("FUZZ_SOURCE_FOLDS_BEST_BIN_DIR", ""),
         agent_cpus=agent_cpus,
         source_guard=source_scope.current_guard(),
         # Upstream targets (phase3_online.upstream_round_env): the build's
@@ -3187,11 +3230,13 @@ def _optimize_and_build(
 
         # cores=0/counts=False: the agent's own turn is model inference, which
         # costs no CPU the fuzzing cores could have used. The CPU work it causes
-        # is charged separately and precisely, as broker_* stages -- every build,
-        # smoke and replay it requests goes through sandbox/broker.py. Recording
-        # the wait anyway keeps the round's wall-clock reconstructable from the
-        # ledger alone, which is what makes the excluded time auditable rather
-        # than merely asserted.
+        # IS charged, two ways: the build/smoke/replay it requests go through
+        # sandbox/broker.py as broker_* stages, and the work it does inside its
+        # own container (local gcc builds, differential drivers, timing loops) is
+        # sampled from that container's cgroup and charged as the agent_cpu stage
+        # (sandbox/session.py). Recording the wait anyway keeps the round's
+        # wall-clock reconstructable from the ledger alone, which is what makes
+        # the excluded time auditable rather than merely asserted.
         with cpu_ledger.timed("agent_wait", cores=0, counts=False,
                               attempt=attempt) as _info, \
                 _rotating_login_context(_rotating_fallback):

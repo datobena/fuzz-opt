@@ -1725,6 +1725,11 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
     if round_corpus:
         # Host-side only (not on the agent env allowlist): the broker's smoke set.
         env["FUZZ_SOURCE_FOLDS_SMOKE_CORPUS_DIR"] = round_corpus["smoke"]
+    # Host-side only, like the smoke set: seed the broker's kept-best binary from
+    # the round's previous best, so the agent's fold-replay-time acceptance gate
+    # compares against the same binary the host replay gate uses as its baseline.
+    if ctx.previous_best_bin:
+        env["FUZZ_SOURCE_FOLDS_BEST_BIN_DIR"] = ctx.previous_best_bin
 
     # No attempt-history block is injected into the optimizer prompt. A previous
     # design listed already-tried folds and told the agent to AVOID them unless a
@@ -2467,6 +2472,7 @@ def _setup_build(*, entry: dict, source_dir: str, out_dir: str,
     row per attempt, charged at the attempt's core count.
     """
     import contextlib
+    from lib import cgroup_cpu
     from lib.core_lock import parse_cpuset
     from prework.prework_build import rebuild_with_prework_image
 
@@ -2481,9 +2487,22 @@ def _setup_build(*, entry: dict, source_dir: str, out_dir: str,
         with timer as info:
             built = rebuild_with_prework_image(
                 entry=entry, source_dir=source_dir, out_dir=out_dir,
-                capture_log=True, cpu=cpus, ccache_dir=ccache_dir)
+                capture_log=True, cpu=cpus, ccache_dir=ccache_dir,
+                cpu_accounting=True)
             ok, log = built if isinstance(built, tuple) else (built, "")
             info["ok"] = bool(ok)
+            # Charge the CPU the build actually burned, read from its own cgroup,
+            # not cores x wall -- a multi-core build billed every core for the
+            # whole wall even after its parallel make had tailed off to one
+            # compile. A missing marker (ARVO's bare `compile`, an older image, a
+            # build killed early) falls back to the cores-x-wall upper bound, which
+            # over-charges but never understates; the row says which it was.
+            measured = cgroup_cpu.parse_build_cpu_s(log)
+            if measured is not None:
+                info["measured_core_s"] = measured
+                info["cpu_source"] = "cgroup"
+            else:
+                info["cpu_source"] = "estimated"
         if ok or i + 1 == len(attempts) or log.startswith("build timed out"):
             break
         logger.warning("online: setup build on cpus %s failed for %s; retrying on "

@@ -58,8 +58,14 @@ def measure_binary(
     ``**_ignored`` absorbs the libFuzzer-only knobs the caller still passes
     (seed, min_partial_units): replay order here is the directory walk and there
     is no prefix to salvage.
+
+    Each pass is timed INSIDE the container (the ``__REPLAY_NS__`` marker), the
+    same way the agent's broker times folds, so the gate and the agent measure the
+    same thing; the outer `docker run` wall time is kept in ``outer_times_s`` for
+    reference only. ``timer: "in-container"`` lets an analysis tell these runs
+    from older whole-run timings.
     """
-    from sandbox.broker import BrokerContext, _replay_command
+    from sandbox.broker import BrokerContext, _replay_command, _parse_replay_ns
 
     ctx = BrokerContext(
         image=image, source_dir="", out_dir=str(out_dir),
@@ -70,11 +76,12 @@ def measure_binary(
     units = sum(1 for p in Path(corpus_dir).rglob("*") if p.is_file())
 
     times: list[float] = []
+    outer_times: list[float] = []
     for i in range(max(int(repeats), 1)):
         t0 = time.monotonic()
         r = subprocess.run(cmd, capture_output=True, text=True,
                            errors="replace", timeout=run_timeout + 60)
-        elapsed = time.monotonic() - t0
+        outer = time.monotonic() - t0
         # afl-showmap exits non-zero for ordinary conditions (2 = a target
         # timeout on some input). Only a run that produced no timing at all is
         # fatal; raising here is what makes a broken gate loud instead of a
@@ -89,7 +96,17 @@ def measure_binary(
                 f"afl-showmap replay {i} produced no coverage report "
                 f"(exit {r.returncode}): {blob[-300:]}"
             )
-        times.append(elapsed)
+        inner = _parse_replay_ns(blob)
+        if inner is None:
+            # The marker is emitted unconditionally around afl-showmap; its
+            # absence means the command never reached it. Never fall back to the
+            # outer wall time, which is mostly container start-up.
+            raise RuntimeError(
+                f"afl-showmap replay {i} produced no in-container timing marker "
+                f"(exit {r.returncode}): {blob[-300:]}"
+            )
+        times.append(inner)
+        outer_times.append(outer)
 
     return {
         "median_time_s": statistics.median(times),
@@ -105,8 +122,96 @@ def measure_binary(
         "executed_units": units,
         "partial": False,
         "times_s": times,
+        "outer_times_s": outer_times,
         "runner": "afl-showmap",
+        "timer": "in-container",
     }
+
+
+def measure_pair_interleaved(
+    *, baseline_out_dir: str | Path, optimized_out_dir: str | Path,
+    corpus_dir: str | Path, fuzz_target: str, cpu: int, repeats: int,
+    run_timeout: int, image: str, sanitizer_env: dict | None = None, **_ignored,
+) -> dict:
+    """Time the baseline and optimized builds SIDE BY SIDE over the same frozen
+    snapshot, alternating order per pair, and report per-pair ratios.
+
+    The replay-speedup gate used to time the baseline (all repeats) and THEN the
+    optimized (all repeats): machine drift between the two runs biased the ratio,
+    and it never cancelled. Timing them as interleaved pairs (baseline,optimized
+    then optimized,baseline, ...) cancels within-pair drift, so the median of the
+    per-pair baseline_i / optimized_i is a clean speedup for the same number of
+    passes. Both builds replay the identical snapshot each pair, so the ratio stays
+    valid even on a capped snapshot. Each pass is timed in-container, like
+    measure_binary.
+
+    Returns ``baseline`` and ``optimized`` (each shaped like measure_binary's
+    result) and ``pair_ratios`` (baseline_i / optimized_i per pair).
+
+    ``**_ignored`` absorbs the shared replay kwargs this helper does not need
+    (seed, memory, shm_size, min_partial_units).
+    """
+    from sandbox.broker import BrokerContext, _replay_command, _parse_replay_ns
+
+    def _ctx(out_dir):
+        return BrokerContext(
+            image=image, source_dir="", out_dir=str(out_dir),
+            corpus_dir=str(corpus_dir), fuzz_target=fuzz_target, project="",
+            cpu=int(cpu), sanitizer_env=dict(sanitizer_env or {}),
+        )
+
+    cmd_base = _replay_command(_ctx(baseline_out_dir))
+    cmd_opt = _replay_command(_ctx(optimized_out_dir))
+    units = sum(1 for p in Path(corpus_dir).rglob("*") if p.is_file())
+
+    def _one(cmd, i):
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           errors="replace", timeout=run_timeout + 60)
+        blob = (r.stdout or "") + (r.stderr or "")
+        if "coverage of" not in blob and "Captured" not in blob:
+            raise RuntimeError(
+                f"afl-showmap replay {i} produced no coverage report "
+                f"(exit {r.returncode}): {blob[-300:]}"
+            )
+        inner = _parse_replay_ns(blob)
+        if inner is None:
+            raise RuntimeError(
+                f"afl-showmap replay {i} produced no in-container timing marker "
+                f"(exit {r.returncode}): {blob[-300:]}"
+            )
+        return inner
+
+    base_times: list[float] = []
+    opt_times: list[float] = []
+    pair_ratios: list[float] = []
+    for i in range(max(int(repeats), 1)):
+        # Alternate which build goes first so order bias cancels across pairs.
+        if i % 2 == 0:
+            b = _one(cmd_base, i)
+            o = _one(cmd_opt, i)
+        else:
+            o = _one(cmd_opt, i)
+            b = _one(cmd_base, i)
+        base_times.append(b)
+        opt_times.append(o)
+        if o > 0:
+            pair_ratios.append(b / o)
+
+    def _result(ts: list[float]) -> dict:
+        med = statistics.median(ts)
+        return {
+            "median_time_s": med,
+            "time_spread_pct": (round(100.0 * (max(ts) - min(ts)) / med, 3)
+                                if ts and med else None),
+            "executed_units": units,
+            "partial": False,
+            "times_s": ts,
+            "runner": "afl-showmap",
+            "timer": "in-container",
+        }
+
+    return {"baseline": _result(base_times), "optimized": _result(opt_times),
+            "pair_ratios": pair_ratios}
 
 
 def find_crashers(*, out_dir: str | Path, corpus_dir: str | Path, fuzz_target: str,

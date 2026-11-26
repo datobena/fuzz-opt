@@ -8,7 +8,7 @@ the pinned prework image and returns the result.
 Two invariants make this a boundary rather than a suggestion:
 
   1. The request surface is a CLOSED ENUM. There is no field anywhere that
-     reaches a shell, a path, or an image name. The agent chooses WHICH of three
+     reaches a shell, a path, or an image name. The agent chooses WHICH of four
      operations runs, never HOW it runs -- everything else comes from
      BrokerContext, which the orchestrator sets.
 
@@ -86,14 +86,17 @@ class BrokerContext:
     # an independently validated private snapshot, not the live writable mount.
     source_guard: object | None = field(default=None, repr=False)
     build_source_dir: str = field(default="", repr=False)
-    # Drift-corrected ("bracketed") replay timing. When ``baseline_ref_dir`` is set
-    # the broker snapshots the FIRST successfully built /out there -- the round's
-    # pristine "beat-this" binary -- and every later replay interleaves that
-    # reference with the candidate, reporting the candidate's time normalised to the
-    # reference's time at the first measurement. That cancels machine drift (turbo /
-    # memory-bandwidth / thermal from neighbour cores) that a stale once-per-round
-    # anchor cannot. Empty -> disabled, falls back to a plain single-binary replay.
-    baseline_ref_dir: str = ""
+    # Kept-best replay timing. ``best_dir`` holds the current "beat-this" binary;
+    # the replay gate times the candidate /out and this binary SIDE BY SIDE every
+    # round, so machine drift (turbo / memory-bandwidth / thermal from neighbour
+    # cores) hits both equally within a pair and cancels in the ratio -- no stale
+    # once-per-round anchor, and no scaling against a lucky stored number. Seeded at
+    # session start from ``best_seed_dir`` (online: the round's previous best, so
+    # the agent never has to build the untouched tree first); with no seed the
+    # first successful build becomes best. Empty best_dir -> the session keeps no
+    # best (the harness-side measure_binary/find_crashers callers, which never mark).
+    best_dir: str = ""
+    best_seed_dir: str = ""
     # FuzzBench targets on the ccache verified list: THIS trial's own ccache (main +
     # cmplog builds) (prework/fb_ccache.py). Empty -> uncached, the command is unchanged.
     ccache_dir: str = ""
@@ -109,11 +112,16 @@ class BrokerContext:
     # None -> fall back to this thread's/the environment's tags (legacy).
     ledger_trial_id: int | None = None
     ledger_iter: int | None = None
-    # Runtime state (not agent-chosen): set true once the reference is captured, and
-    # the reference's own replay time at that first measurement (the normalisation
-    # anchor). One BrokerContext per session, so these persist across requests.
-    ref_ready: bool = field(default=False, repr=False)
-    ref_anchor_s: float = field(default=0.0, repr=False)
+    # Runtime state (not agent-chosen); one BrokerContext per session, so these
+    # persist across requests. ``best_ready`` once best_dir holds a binary (seeded
+    # or captured from the first build). The three sequence flags gate ``mark_best``:
+    # it keeps the current /out only after a successful build, then a clean smoke,
+    # then a replay_time -- in that order, with no build since (a build replaces
+    # /out, so it resets the other two).
+    best_ready: bool = field(default=False, repr=False)
+    built_ok: bool = field(default=False, repr=False)
+    smoked_ok: bool = field(default=False, repr=False)
+    replayed_ok: bool = field(default=False, repr=False)
     # Labels (sandbox.launch.LABEL_*) for every container started for this
     # session -- session, trial, round -- on top of the launcher's own. Set by
     # the orchestrator; nothing the agent sends reaches them.
@@ -332,7 +340,10 @@ def _replay_command(ctx: BrokerContext, out_dir: str | None = None) -> list[str]
     forkserver -- the AFL analogue of libFuzzer's -runs=0, and the measurement
     the replay-speedup gate is built on. Pinned to one CPU so timings are stable.
     ``out_dir`` selects which built /out to replay (default: the candidate); the
-    bracketed path passes the reference binary's dir here too.
+    kept-best path passes best_dir here too.
+
+    afl-showmap itself is timed INSIDE the container (the ``__REPLAY_NS__``
+    marker), so container start-up never enters the number -- see _parse_replay_ns.
     """
     out_dir = out_dir or ctx.out_dir
     return [
@@ -370,8 +381,17 @@ def _replay_command(ctx: BrokerContext, out_dir: str | None = None) -> list[str]
         # single file, so /dev/null is valid and no per-input I/O pollutes the
         # timing.
         f"{_map_size_prefix(ctx)}"
+        # Time afl-showmap INSIDE the container. The outer `docker run` wall clock
+        # carries container start-up (~0.37s of a 0.6s zlib pass, more under load),
+        # which compresses every speedup toward 1.0 and adds noise (zlib: 1.04x at
+        # 2.0% outer vs 1.11x at 0.4% inner). The marker goes to stderr so it never
+        # disturbs afl-showmap's own stdout; _parse_replay_ns reads it, and a
+        # missing marker fails the measurement loudly. The exit code stays
+        # afl-showmap's (rc), so a target timeout still reads as one.
+        "s=$(date +%s%N); "
         f"/out/afl-showmap -C -i /corpus -o /dev/null -t 5000+ -m none -- "
-        f"/out/{ctx.fuzz_target}",
+        f"/out/{ctx.fuzz_target}; rc=$?; e=$(date +%s%N); "
+        'echo "__REPLAY_NS__ $((e-s))" >&2; exit $rc',
     ]
 
 
@@ -390,6 +410,27 @@ def _map_size_prefix(ctx: BrokerContext) -> str:
         return ""
     return (f"m=$(AFL_DUMP_MAP_SIZE=1 /out/{ctx.fuzz_target} 2>/dev/null); "
             f'case "$m" in ""|*[!0-9]*) ;; *) export AFL_MAP_SIZE=$m;; esac; ')
+
+
+_REPLAY_NS_RE = re.compile(r"__REPLAY_NS__\s+(\d+)")
+
+
+def _parse_replay_ns(blob: str) -> float | None:
+    """Seconds measured INSIDE the replay container, from the ``__REPLAY_NS__``
+    marker _replay_command wraps afl-showmap to print on stderr.
+
+    None when the marker is absent -- a run that never reached the timed command,
+    e.g. afl-showmap aborting before the forkserver. The caller then fails the
+    measurement rather than trust the outer `docker run` wall clock, which is
+    mostly container start-up and would read as a very fast binary.
+    """
+    m = _REPLAY_NS_RE.search(blob or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1)) / 1e9
+    except (ValueError, OverflowError):
+        return None
 
 
 def _run_build(ctx: BrokerContext) -> tuple[bool, str]:
@@ -430,7 +471,7 @@ def _run_build_snapshot(ctx: BrokerContext) -> tuple[bool, str]:
     if not ctx.stop.is_set():
         _restore_ownership(ctx)
     if rc == 0:
-        _capture_reference(ctx)
+        _capture_best(ctx)
     return rc == 0, blob
 
 
@@ -476,26 +517,52 @@ def finish_ownership(ctx: BrokerContext) -> bool:
     return _restore_ownership(ctx, after_stop=True)
 
 
-def _capture_reference(ctx: BrokerContext) -> None:
-    """Snapshot the FIRST successfully built /out as the bracketing reference.
+def _copy_tree(src: str, dst: str) -> None:
+    """Replace ``dst`` with a copy of ``src``, symlinks preserved (a built /out
+    carries them)."""
+    if os.path.exists(dst):
+        shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst, symlinks=True)
 
-    The skill builds the pristine round-start tree before applying any fold (to
-    anchor the baseline), so the first successful build is that "beat-this" binary.
-    Copied aside once because the next build overwrites /out with a candidate.
-    Best-effort: on any failure bracketing simply stays off and the replay falls
-    back to a plain single-binary measurement.
+
+def seed_best_dir(ctx: BrokerContext) -> None:
+    """Seed the kept-best binary at session start from ``best_seed_dir`` (online:
+    the round's previous best).
+
+    With no seed the first successful build becomes best instead (_capture_best).
+    Best-effort: a failed seed just leaves best unset, and the first build takes
+    over -- the agent still gets a beat-this binary, only a round-start one.
     """
-    if not ctx.baseline_ref_dir or ctx.ref_ready:
+    if not ctx.best_dir or ctx.best_ready or not ctx.best_seed_dir:
         return
     try:
-        if os.path.exists(ctx.baseline_ref_dir):
-            shutil.rmtree(ctx.baseline_ref_dir, ignore_errors=True)
-        shutil.copytree(ctx.out_dir, ctx.baseline_ref_dir, symlinks=True)
-        ctx.ref_ready = True
-        logger.info("captured bracketing reference binary into %s", ctx.baseline_ref_dir)
+        _copy_tree(ctx.best_seed_dir, ctx.best_dir)
+        ctx.best_ready = True
+        logger.info("seeded kept-best binary from %s", ctx.best_seed_dir)
     except OSError as e:
-        logger.warning("could not capture bracketing reference (%s); replay timing "
-                       "will be un-bracketed", e)
+        logger.warning("could not seed kept-best binary (%s); the first build "
+                       "will become best instead", e)
+
+
+def _capture_best(ctx: BrokerContext) -> None:
+    """The first successful build becomes the kept-best when none was seeded.
+
+    Online rounds seed best from the previous best (seed_best_dir), so the agent
+    is told not to build the untouched tree first; this covers only the non-online
+    path, where the first build IS the beat-this binary. Copied aside once because
+    the next build overwrites /out with a candidate. Best-effort: on failure the
+    session keeps no best and replay_time fails until a successful build captures
+    one.
+    """
+    if not ctx.best_dir or ctx.best_ready:
+        return
+    try:
+        _copy_tree(ctx.out_dir, ctx.best_dir)
+        ctx.best_ready = True
+        logger.info("captured the first build as the kept-best binary into %s",
+                    ctx.best_dir)
+    except OSError as e:
+        logger.warning("could not capture the first build as kept-best (%s)", e)
 
 
 def _crash_scan_command(ctx: BrokerContext, out_dir: str, corpus_dir: str) -> list[str]:
@@ -667,84 +734,116 @@ def _run_smoke(ctx: BrokerContext) -> tuple[bool, str]:
 
 
 def _timed_replay(ctx: BrokerContext, out_dir: str) -> float | None:
-    """One replay pass over the fixed corpus; wall seconds, or None if it did not
-    actually execute the corpus (afl-showmap prints no coverage line -- the run
-    failed before the forkserver and the elapsed time is pure start-up cost,
-    indistinguishable from a very fast binary, so it must never be timed)."""
+    """One replay pass over the fixed corpus; IN-CONTAINER seconds, or None if it
+    did not actually execute the corpus.
+
+    The time comes from the ``__REPLAY_NS__`` marker afl-showmap is wrapped to
+    print (_parse_replay_ns), NOT from the outer ``docker run`` wall clock, so
+    container start-up never sits in the number. None when afl-showmap printed no
+    coverage line (it failed before the forkserver, and the elapsed time is pure
+    start-up cost, indistinguishable from a very fast binary), when the timing
+    marker is missing, or on a timeout / the session's end. The outer wall time is
+    kept in the audit log only -- never used as a fallback timing.
+    """
     t0 = time.monotonic()
     rc, blob = _run(_replay_command(ctx, out_dir), REPLAY_TIMEOUT_SECS, ctx)
-    elapsed = time.monotonic() - t0
-    _audit(ctx, "replay", f"dir={out_dir} rc={rc} elapsed={elapsed:.3f}\n{blob[-2000:]}")
+    outer_s = time.monotonic() - t0
+    inner_s = _parse_replay_ns(blob)
+    _audit(ctx, "replay",
+           f"dir={out_dir} rc={rc} inner_s={inner_s} outer_s={outer_s:.3f}\n"
+           f"{blob[-2000:]}")
     if rc in (124, SESSION_ENDED_RC):
         return None
     if "coverage of" not in blob and "Captured" not in blob:
         logger.error("replay produced no coverage report; refusing to time it: %s",
                      blob[-300:])
         return None
-    return elapsed
+    if inner_s is None:
+        logger.error("replay produced no in-container timing marker; refusing to "
+                     "time it: %s", blob[-300:])
+        return None
+    return inner_s
 
 
 def _run_replay(ctx: BrokerContext, repeats: int) -> dict | None:
-    """Median replay time of the candidate /out, in seconds (or None on failure).
+    """Time the candidate /out and the kept-best binary SIDE BY SIDE, and report
+    the candidate's speedup against the best (or None on failure).
 
-    Plain mode (no reference captured): median of ``repeats`` passes over the
-    candidate, compared later against a separately-anchored baseline.
-
-    Bracketed mode (reference captured on the first build): each of ``repeats``
-    pairs times the reference binary and the candidate back-to-back, so machine
-    drift (turbo / memory-bandwidth / thermal from neighbour cores) hits both
-    equally. The reported ``seconds`` is the candidate normalised to the
-    reference's time at the first measurement (``ref_anchor_s``) -- i.e. the
-    candidate expressed in the anchor's conditions -- which is directly comparable
-    across cycles without a stale once-per-round baseline.
+    Each of ``repeats`` pairs times the kept best and the candidate back to back,
+    alternating which goes first (best,candidate then candidate,best, ...), so
+    machine drift (turbo / memory-bandwidth / thermal from neighbour cores) hits
+    both equally within a pair. ``speedup_vs_best`` is the median over pairs of
+    best_i / candidate_i; ``seconds`` and ``best_seconds`` are the medians of the
+    candidate's and the best's own passes. This fixes three faults of the old
+    reference/anchor math at once: two timings per comparison instead of four, no
+    assumption that drift scales both binaries equally, and no selection-biased
+    "lucky best" stored number.
 
     The whole measurement holds the core lock so no build (this process or the
     harness rebuild) can slip between passes and skew it.
     """
-    bracketed = bool(ctx.baseline_ref_dir) and ctx.ref_ready
-    ref_times: list[float] = []
+    if not ctx.best_ready or not ctx.best_dir:
+        # Nothing to beat yet. In the non-online path the first successful build
+        # establishes best, so a replay_time before any build cannot be timed.
+        logger.error("replay_time requested before a kept-best binary exists")
+        return None
+    best_times: list[float] = []
     cand_times: list[float] = []
     with core_lock(ctx.cpu):
-        if not bracketed:
-            for _ in range(repeats):
-                e = _timed_replay(ctx, ctx.out_dir)
-                if e is None:
-                    return None
-                cand_times.append(e)
-        else:
-            for _ in range(repeats):
-                e_ref = _timed_replay(ctx, ctx.baseline_ref_dir)
-                if e_ref is None:
+        for i in range(repeats):
+            if i % 2 == 0:
+                e_best = _timed_replay(ctx, ctx.best_dir)
+                if e_best is None:
                     return None
                 e_cand = _timed_replay(ctx, ctx.out_dir)
                 if e_cand is None:
                     return None
-                ref_times.append(e_ref)
-                cand_times.append(e_cand)
-    if not cand_times:
+            else:
+                e_cand = _timed_replay(ctx, ctx.out_dir)
+                if e_cand is None:
+                    return None
+                e_best = _timed_replay(ctx, ctx.best_dir)
+                if e_best is None:
+                    return None
+            best_times.append(e_best)
+            cand_times.append(e_cand)
+    if not cand_times or not best_times:
         return None
-    if not bracketed:
-        return {"seconds": statistics.median(cand_times), "bracketed": False}
-    ref_now = statistics.median(ref_times)
-    # Anchor on the first bracketed call -- a real measured pass, not a guess.
-    if ctx.ref_anchor_s <= 0.0:
-        ctx.ref_anchor_s = ref_now
-    anchor = ctx.ref_anchor_s
-    # Per-pair normalisation cancels within-pair drift, then median across pairs.
-    corrected = [c * (anchor / r) if r > 0 else c
-                 for r, c in zip(ref_times, cand_times)]
+    ratios = [b / c for b, c in zip(best_times, cand_times) if c > 0]
     out = {
-        "seconds": statistics.median(corrected),
-        "raw_seconds": statistics.median(cand_times),
-        "reference_seconds": ref_now,
-        "reference_anchor_seconds": anchor,
-        "bracketed": True,
+        "speedup_vs_best": statistics.median(ratios) if ratios else None,
+        "seconds": statistics.median(cand_times),
+        "best_seconds": statistics.median(best_times),
     }
-    _audit(ctx, "replay-bracket",
-           f"corrected={out['seconds']:.3f} raw={out['raw_seconds']:.3f} "
-           f"ref_now={ref_now:.3f} ref_anchor={anchor:.3f} "
-           f"drift={anchor / ref_now if ref_now else 1.0:.3f}x")
+    _audit(ctx, "replay",
+           "best-vs-candidate pairs (best_s, cand_s): "
+           + ", ".join(f"({b:.4f},{c:.4f})"
+                       for b, c in zip(best_times, cand_times))
+           + f" -> speedup_vs_best={out['speedup_vs_best']}")
     return out
+
+
+def _run_mark_best(ctx: BrokerContext) -> tuple[bool, str]:
+    """Keep the current /out as the new best to beat.
+
+    Refused unless the current build has, in order and with no build since, passed
+    build, then smoke, then replay_time -- so a dead-on-arrival or never-measured
+    binary can never become the bar every later fold is judged against. The agent
+    still sends no paths; the op set stays a closed enum.
+    """
+    if not (ctx.built_ok and ctx.smoked_ok and ctx.replayed_ok):
+        return False, (
+            "mark_best refused: keep only a build that passed build, then smoke, "
+            "then replay_time, in that order and with no build since "
+            f"(built={ctx.built_ok}, smoked={ctx.smoked_ok}, "
+            f"replayed={ctx.replayed_ok}).")
+    try:
+        _copy_tree(ctx.out_dir, ctx.best_dir)
+    except OSError as e:
+        return False, f"mark_best could not copy the current build: {e}"
+    ctx.best_ready = True
+    _audit(ctx, "mark_best", f"kept {ctx.out_dir} as the new best ({ctx.best_dir})")
+    return True, "kept the current build as the new best to beat"
 
 
 def _tail(blob: str) -> str:
@@ -776,8 +875,10 @@ def handle_request(req, ctx: BrokerContext) -> dict:
     Every op here is real CPU work the optimizer causes, so each is timed into
     the CPU ledger. This is the ONLY place agent-requested compute can happen --
     the request surface is a closed enum -- which is what makes "everything
-    except the model wait" measurable at a single point. All three ops are
-    pinned to ctx.cpu, so core-seconds equal wall-seconds.
+    except the model wait" measurable at a single point. The three docker ops
+    (build, smoke, replay_time) are pinned to ctx.cpu, so their core-seconds equal
+    their wall-seconds; mark_best is a local copy of the just-measured build, timed
+    the same way for completeness.
     """
     if not isinstance(req, dict):
         return {"ok": False, "error": "malformed request"}
@@ -790,6 +891,10 @@ def handle_request(req, ctx: BrokerContext) -> dict:
             ok, blob = _run_build(ctx)
             info["ok"] = ok
             _note_session_end(ctx, info)
+        # A build replaces /out, so the kept-best sequence restarts here.
+        ctx.built_ok = ok
+        ctx.smoked_ok = False
+        ctx.replayed_ok = False
         return {"ok": ok, "log": _tail(blob)}
 
     if op == "smoke":
@@ -797,6 +902,8 @@ def handle_request(req, ctx: BrokerContext) -> dict:
             ok, blob = _run_smoke(ctx)
             info["ok"] = ok
             _note_session_end(ctx, info)
+        # Counts toward mark_best only as a clean smoke of a good current build.
+        ctx.smoked_ok = bool(ok and ctx.built_ok)
         return {"ok": ok, "log": _tail(blob)}
 
     if op == "replay_time":
@@ -810,9 +917,18 @@ def handle_request(req, ctx: BrokerContext) -> dict:
             _note_session_end(ctx, info)
         if result is None:
             return {"ok": False, "error": "replay did not complete"}
-        # Agent-facing reply stays a single number; the bracketing detail
-        # (raw vs corrected, reference time) is recorded host-side only.
-        return {"ok": True, "seconds": result["seconds"], "repeats": repeats}
+        # A measured candidate, after a good build and smoke, may be marked best.
+        ctx.replayed_ok = bool(ctx.built_ok and ctx.smoked_ok)
+        return {"ok": True, "speedup_vs_best": result["speedup_vs_best"],
+                "seconds": result["seconds"], "best_seconds": result["best_seconds"],
+                "repeats": repeats}
+
+    if op == "mark_best":
+        with cpu_ledger.timed("broker_mark_best", cores=1, **_ledger_tags(ctx)) as info:
+            ok, blob = _run_mark_best(ctx)
+            info["ok"] = ok
+            _note_session_end(ctx, info)
+        return {"ok": True, "log": blob} if ok else {"ok": False, "error": blob}
 
     return {"ok": False, "error": f"unknown op: {op}"}
 
