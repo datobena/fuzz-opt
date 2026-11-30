@@ -1,0 +1,13 @@
+# Regenerable build cache and machine-local state — never committed.
+# Committed artifacts are the graph outputs themselves: graph.json,
+# graph.html, GRAPH_REPORT.md, manifest.json, cost.json (see ../CLAUDE.md).
+
+# AST/semantic build cache, hook sessions, query stamps (regenerable, large).
+cache/
+
+# Dated snapshot copies of prior builds (git history already keeps these).
+20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
+
+# Local build state: absolute interpreter/scan-root paths, label signatures,
+# pending label edits — machine-specific, must not travel between checkouts.
+.graphify_*
