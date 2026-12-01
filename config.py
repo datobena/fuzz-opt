@@ -170,9 +170,10 @@ PHASE2_REPLAY_BUDGET_SECS = int(os.environ.get("PHASE2_REPLAY_BUDGET_SECS", "180
 # Share of the TUNING partition used for the agent's smoke command. A crash is
 # reported to the agent with its sanitizer report. Held-out inputs never enter it.
 ONLINE_SMOKE_FRACTION = float(os.environ.get("ONLINE_SMOKE_FRACTION", "0.05"))
-# Compatibility option: expand pre-optimization crash filtering against the
-# active binary to the whole harvest. Final candidate crash checking and replay
-# timing always use only the proportionally sampled held-out gate set.
+# Legacy option, now without effect (prepare_round_corpus logs a warning): it
+# widened the pre-round crash filter to the whole harvest, but the filter now
+# scans exactly the selected tuning and gate sets, each whole and on its own --
+# the crash lists every later check compares with -- and nothing reads the rest.
 ONLINE_GATE_FULL_SET = os.environ.get("ONLINE_GATE_FULL_SET", "0") == "1"
 
 # Hard upper bound on units the replay gate times, per pass. 0 = no manual cap

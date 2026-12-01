@@ -60,7 +60,7 @@ def test_default_context_keeps_todays_export_strings(tmp_path, monkeypatch):
         "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 " + DEFAULT_EXPORTS
         + "s=$(date +%s%N); /out/afl-showmap -C ")
     scan = broker._crash_scan_command(ctx, ctx.out_dir, ctx.corpus_dir)[-1]
-    assert ("AFL_CMIN_CRASHES_ONLY=1 " + DEFAULT_EXPORTS + "/out/afl-showmap -q -Z") in scan
+    assert ("AFL_PRINT_FILENAMES=1 " + DEFAULT_EXPORTS + "/out/afl-showmap -i /corpus") in scan
     assert _smoke_cmd(ctx, monkeypatch).startswith(
         DEFAULT_SMOKE_EXPORTS + "printf '' > /tmp/e; ")
     report = broker._crash_report_command(ctx, ctx.out_dir, ctx.corpus_dir, ["a"])[-1]
@@ -348,7 +348,9 @@ def test_run_round_threads_the_kinds_set_into_host_checks(monkeypatch, tmp_path,
     calls = {}
     rc = {k: 1 for k in ("harvested", "checked_count", "crashers_removed",
                          "tuning_count", "units_per_s", "budget_secs", "smoke_count")}
-    rc.update(tuning="tuning", smoke="smoke", checked="checked", gate="gate")
+    rc.update(tuning="tuning", smoke="smoke", gate="gate", tuning_all="tuning_all",
+              gate_all="gate_all", crash_lists="crash_lists.json",
+              tuning_all_crashers=[], gate_all_crashers=[])
     monkeypatch.setattr(phase3_online.config, "ONLINE_FIXED_MUTATION_CORPUS", True)
     monkeypatch.setattr(phase3_online, "prepare_round_corpus",
                         lambda **kw: calls.setdefault("prepare", kw) and rc)
@@ -370,10 +372,14 @@ def test_run_round_threads_the_kinds_set_into_host_checks(monkeypatch, tmp_path,
     monkeypatch.setattr(phase2_setup, "optimize_and_build", optimize)
     monkeypatch.setattr(phase2_setup, "_reject_if_optimization_removed_bug",
                         lambda **kw: (kw["optimization_ready"], None))
+    # Only the new build crashes ("crash"); the differential check then rescans
+    # the previous best, which must get the same sanitizer set.
     monkeypatch.setattr(phase3_online.afl_replay, "find_crashers",
-                        lambda **kw: calls.setdefault("find", kw) and {
+                        lambda **kw: calls.setdefault("find", kw) and
+                        calls.setdefault("finds", []).append(kw) or {
                             "ok": True, "scanned": 1, "expected": 1,
-                            "crashers": ["c"] if gate_result == "crash" else []})
+                            "crashers": ["c"] if gate_result == "crash"
+                            and kw["out_dir"] != ctx.previous_best_bin else []})
     monkeypatch.setattr(phase3_online.afl_replay, "crash_report",
                         lambda **kw: calls.setdefault("report", kw) and "r")
     monkeypatch.setattr(phase2_setup, "run_replay_speedup",
@@ -387,6 +393,8 @@ def test_run_round_threads_the_kinds_set_into_host_checks(monkeypatch, tmp_path,
 
     assert calls["prepare"]["sanitizer_env"] == expected
     assert calls["find"].get("sanitizer_env") == expected
+    assert len(calls["finds"]) == (2 if gate_result == "crash" else 1)
+    assert all(kw.get("sanitizer_env") == expected for kw in calls["finds"])
     if gate_result == "crash":
         assert calls["report"].get("sanitizer_env") == expected
         assert "replay" not in calls
@@ -394,7 +402,7 @@ def test_run_round_threads_the_kinds_set_into_host_checks(monkeypatch, tmp_path,
         assert calls["replay"]["sanitizer_env"] == expected
     if expected is None:
         # ARVO keeps the exact argument lists it had.
-        assert "sanitizer_env" not in calls["find"]
+        assert all("sanitizer_env" not in kw for kw in calls["finds"])
         assert not any(k.startswith("PHASE2_SANITIZER") for k in calls["env"])
     else:
         assert json.loads(calls["env"]["PHASE2_SANITIZER_ENV"]) == expected

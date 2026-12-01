@@ -235,3 +235,29 @@ def test_launcher_labels_carry_the_experiment_once_set(monkeypatch):
     labels = launch.launcher_labels()
     assert labels[launch.LABEL_EXPERIMENT] == "exp-1"
     assert labels[launch.LABEL_LAUNCHER] == launch.launcher_token()
+
+
+def test_tuning_all_and_its_crasher_list_are_mounted_read_only():
+    cmd = build_agent_docker_command(
+        image="bench-sandbox/agent", src="/s", profile="/p", tools="/t",
+        sock="/k", network="n", env={},
+        tuning_all="/r/corpus/tuning_all", tuning_crashers="/r/corpus/tuning_all_crashers.txt")
+    joined = " ".join(cmd)
+    assert "-v /r/corpus/tuning_all:/work/tuning-all:ro" in joined
+    assert "-v /r/corpus/tuning_all_crashers.txt:/work/tuning-all-crashers.txt:ro" in joined
+    plain = " ".join(build_agent_docker_command(
+        image="bench-sandbox/agent", src="/s", profile="/p", tools="/t",
+        sock="/k", network="n", env={}))
+    assert "tuning-all" not in plain                     # standalone: no such mount
+
+
+def test_tuning_all_vars_are_allowlisted_and_rewritten_but_host_crash_vars_are_not():
+    assert "FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR" in ENV_ALLOWLIST
+    assert "FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS" in ENV_ALLOWLIST
+    env = build_agent_env({
+        "FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR": "/home/x/results/exp/libxml2-arvo-1972/c/tuning_all",
+        "FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS": "/home/x/results/e/c/tuning_all_crashers.txt",
+        "FUZZ_SOURCE_FOLDS_CRASH_CORPUS_DIR": "/home/x/results/e/c/tuning_all",
+        "FUZZ_SOURCE_FOLDS_CRASH_LIST": "/home/x/results/e/c/crash_lists.json"})
+    assert env == {"FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR": "/work/tuning-all",
+                   "FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS": "/work/tuning-all-crashers.txt"}

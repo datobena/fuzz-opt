@@ -7,6 +7,9 @@ with full filesystem, network, and docker access.
 What the agent gets:
     /work/src       the source tree, writable, .git stripped
     /work/profile   the harness-built profile (hotspots.txt ...) and fixed corpus, read-only
+    /work/tuning-all  online rounds: the round's UNFILTERED tuning inputs, read-only,
+                    and /work/tuning-all-crashers.txt, those that crash the
+                    binary the round started with
     /work/bin       broker-client scripts, read-only
     /run/broker.sock the only way to reach docker
 
@@ -36,6 +39,12 @@ logger = logging.getLogger(__name__)
 WORK_ROOT = "/work"
 SRC_MOUNT = f"{WORK_ROOT}/src"
 PROFILE_MOUNT = f"{WORK_ROOT}/profile"
+# Online rounds: the round's unfiltered tuning set (crashers of the round's
+# starting binary included) and the list of those crashers, both read-only, for
+# the agent's own crash and equivalence checks. Timing and profiling use the
+# filtered fixed corpus. No gate data is ever mounted.
+TUNING_ALL_MOUNT = f"{WORK_ROOT}/tuning-all"
+TUNING_CRASHERS_MOUNT = f"{WORK_ROOT}/tuning-all-crashers.txt"
 TOOLS_MOUNT = f"{WORK_ROOT}/bin"
 SOCK_MOUNT = "/run/broker.sock"
 # Where the CLI looks for skills. NOT under /work: the agent's HOME is the only
@@ -71,6 +80,10 @@ ENV_ALLOWLIST: tuple[str, ...] = (
     # agent can never reach docker through them.
     "FUZZ_SOURCE_FOLDS_REPLAY_COMMAND",
     "FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND",
+    # Online rounds: the unfiltered tuning set and its crasher list (mounted
+    # read-only by the session; see TUNING_ALL_MOUNT).
+    "FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR",
+    "FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS",
 )
 
 # Where each allowlisted path variable is remapped inside the sandbox.
@@ -80,6 +93,8 @@ _PATH_REWRITES = {
     "FUZZ_SOURCE_FOLDS_CORPUS_DIR": f"{WORK_ROOT}/corpus",
     "FUZZ_SOURCE_FOLDS_FIXED_CORPUS_DIR": f"{WORK_ROOT}/corpus-fixed",
     "FUZZ_SOURCE_FOLDS_PROFILE_ARTIFACT_DIR": PROFILE_MOUNT,
+    "FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR": TUNING_ALL_MOUNT,
+    "FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS": TUNING_CRASHERS_MOUNT,
 }
 
 
@@ -225,6 +240,7 @@ def build_agent_docker_command(
     env: dict, memory: str = "8g", cpus: str = "", skill: str = "",
     skill_name: str = "", harness: str = "", transcripts: str = "",
     name: str = "", labels: dict | None = None,
+    tuning_all: str = "", tuning_crashers: str = "",
 ) -> list[str]:
     """`docker run` for the agent container. No socket, no host filesystem.
 
@@ -285,6 +301,11 @@ def build_agent_docker_command(
         # these very bugs (leak-inventory item 10). Nothing prior is visible
         # to the agent; only this run's record travels back out.
         cmd += ["-v", f"{transcripts}:{TRANSCRIPTS_MOUNT}"]
+    if tuning_all:
+        # Online rounds: the unfiltered tuning set, read-only (TUNING_ALL_MOUNT).
+        cmd += ["-v", f"{tuning_all}:{TUNING_ALL_MOUNT}:ro"]
+    if tuning_crashers:
+        cmd += ["-v", f"{tuning_crashers}:{TUNING_CRASHERS_MOUNT}:ro"]
     if harness:
         # OSS-Fuzz keeps the harness NEXT TO the project dir, not inside it, so
         # it falls outside the /work/src mount. Read-only: the prompt forbids

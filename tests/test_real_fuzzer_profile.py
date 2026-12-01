@@ -135,7 +135,7 @@ def test_snapshot_corpus_freezes_flat_copy(tmp_path):
 
     assert count == 2
     names = sorted(p.name for p in dst.iterdir())
-    assert names == ["unit_00000000", "unit_00000001"]
+    assert names == ["a", "b"]                      # own names, flattened
     # Re-snapshotting replaces wholesale (no stale leftovers).
     (src / "a").unlink()
     assert profile.snapshot_corpus(src, dst) == 1

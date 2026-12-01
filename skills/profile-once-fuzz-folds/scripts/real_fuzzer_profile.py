@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import os
@@ -138,8 +139,30 @@ def _count_files(directory: str | Path) -> int:
     return sum(1 for p in directory.rglob("*") if p.is_file())
 
 
+def flat_names(files) -> list[tuple[Path, str]]:
+    """Each file with the flat name it is copied under: its OWN name (any
+    character outside [A-Za-z0-9_.,:+=-] as "_"), plus a "__2", "__3", ...
+    suffix only where an earlier file already took that name. Deterministic in
+    ``files`` order. Same rule as the harness's phase2_setup._flat_names, so an
+    input keeps one name through every copy."""
+    used, out = set(), []
+    for p in files:
+        base = re.sub(r"[^A-Za-z0-9_.,:+=-]", "_", Path(p).name)
+        # ASCII now, so characters are bytes: keep base + suffix within the
+        # 255-byte filename limit.
+        name, k = base[:255], 1
+        while name in used:
+            k += 1
+            suffix = f"__{k}"
+            name = base[:255 - len(suffix)] + suffix
+        used.add(name)
+        out.append((Path(p), name))
+    return out
+
+
 def snapshot_corpus(source_dir: str | Path, dest_dir: str | Path) -> int:
-    """Freeze a flat copy of the current corpus for a reproducible replay set.
+    """Freeze a flat copy of the current corpus for a reproducible replay set,
+    each input under its own name (flat_names).
 
     Returns the number of files copied. The destination is replaced wholesale so
     each snapshot is an exact, immutable picture of the corpus at that cycle.
@@ -149,13 +172,10 @@ def snapshot_corpus(source_dir: str | Path, dest_dir: str | Path) -> int:
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    count = 0
-    for src_path in sorted(source_dir.rglob("*")):
-        if not src_path.is_file():
-            continue
-        shutil.copy2(src_path, dest_dir / f"unit_{count:08d}")
-        count += 1
-    return count
+    files = [p for p in sorted(source_dir.rglob("*")) if p.is_file()]
+    for src_path, name in flat_names(files):
+        shutil.copy2(src_path, dest_dir / name)
+    return len(files)
 
 
 def seed_evolving_corpus(

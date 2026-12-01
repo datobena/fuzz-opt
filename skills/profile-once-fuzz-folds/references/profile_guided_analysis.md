@@ -31,8 +31,9 @@ provenance self-audit places it in Category 1 (fuzz-invariant), Category 2 (bit-
 memoization), or Category 3 (behavior-preserving algorithmic reimplementation). Anything that
 disables, skips, gates, or approximates a path processing fuzzer-derived data is Forbidden and must
 never be reported as a fold — above all, never recommend a change gated on `FUZZING_BUILD_MODE_*` /
-`LIB_FUZZING_ENGINE` or any fuzz-only macro that alters an input-dependent path. Adding crashes is
-fine; removing one never is.
+`LIB_FUZZING_ENGINE` or any fuzz-only macro that alters an input-dependent path. Removing a crash is
+never acceptable. A removed crash, or an added one the kept best does not have, is refused at
+mark-best and rejects the round at the host gate.
 
 1. Recommend changes in library and project source only. Never optimize the harness itself or shared
    fuzz-only support code.

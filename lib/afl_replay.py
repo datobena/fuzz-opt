@@ -232,6 +232,32 @@ def find_crashers(*, out_dir: str | Path, corpus_dir: str | Path, fuzz_target: s
     return scan_for_crashers(ctx, str(out_dir), str(corpus_dir))
 
 
+def find_new_crashers(*, out_dir: str | Path, old_out_dir: str | Path | None,
+                      corpus_dir: str | Path, fuzz_target: str, cpu: int, image: str,
+                      sanitizer_env: dict | None = None,
+                      saved_old: list | None = None,
+                      saved_timeouts: list | None = None) -> dict:
+    """Compare the crashers of ``out_dir`` and ``old_out_dir``, both run over
+    the same ``corpus_dir`` in the same order (broker.differential_crash_scan,
+    which has the why and the result shape). Without ``saved_old``: one-way,
+    the new binary's crashers the old one does not share, the old binary
+    scanned only when the new one crashed. With ``saved_old`` (the old binary's
+    saved crash list over this dir): two-way, new AND removed crashers, the old
+    binary rescanned only when the new one's list differs from it;
+    ``saved_timeouts`` is the old binary's saved timeout list there."""
+    from sandbox.broker import differential_crash_scan
+
+    san = {"sanitizer_env": sanitizer_env} if sanitizer_env else {}
+
+    def scan(o, c):
+        return find_crashers(out_dir=o, corpus_dir=c, fuzz_target=fuzz_target,
+                             cpu=cpu, image=image, **san)
+    return differential_crash_scan(str(out_dir), str(old_out_dir or ""),
+                                   str(corpus_dir), scan_fn=scan,
+                                   two_way=saved_old is not None, saved_old=saved_old,
+                                   saved_timeouts=saved_timeouts)
+
+
 def crash_report(*, out_dir: str | Path, corpus_dir: str | Path, fuzz_target: str,
                  cpu: int, image: str, names: list[str],
                  sanitizer_env: dict | None = None) -> str:

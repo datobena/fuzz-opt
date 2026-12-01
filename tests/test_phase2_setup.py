@@ -202,9 +202,9 @@ def test_augment_corpus_with_mutations_combines_seed_and_mutations(monkeypatch, 
     monkeypatch.setattr(mutation_capture, "run_mutation_capture", fake_capture)
     combined = phase2_setup._augment_corpus_with_mutations(env, "t")
     assert combined is not None
+    # Every input keeps its own name: no seed_/mut_ renumbering.
     names = sorted(p.name for p in Path(combined).iterdir())
-    assert sum(1 for f in names if f.startswith("seed_")) == 2
-    assert sum(1 for f in names if f.startswith("mut_")) == 4
+    assert names == ["s0", "s1"] + [f"unit_{i:08d}" for i in range(4)]
     # env CORPUS_DIR is repointed to the combined corpus for build_corpus.py
     assert env["FUZZ_SOURCE_FOLDS_CORPUS_DIR"] == combined
 
@@ -303,9 +303,7 @@ def test_run_replay_speedup_freezes_snapshot_and_compares(monkeypatch, tmp_path)
     assert len(set(captured["corpus_dirs"])) == 1
     snapshot = Path(captured["corpus_dirs"][0])
     assert snapshot == diff_dir / "profiles" / "replay_snapshot"
-    assert sorted(p.name for p in snapshot.iterdir()) == [
-        "unit_00000000", "unit_00000001",
-    ]
+    assert sorted(p.name for p in snapshot.iterdir()) == ["deep_a", "deep_b"]
 
 
 def test_run_replay_speedup_afl_path_uses_interleaved_pairs(monkeypatch, tmp_path):
@@ -2069,3 +2067,84 @@ def test_profile_sanity_diagnoses_zero_source_attribution(tmp_path, dso_evidence
     assert "samples were collected but none mapped to target source" in why
     assert "symbolizer/file attribution" in why
     assert "almost certainly did not sample" not in why
+
+
+def test_flat_names_keep_names_and_disambiguate_clashes_deterministically(tmp_path):
+    from sandbox.broker import _SAFE_NAME_RE
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(); b.mkdir()
+    files = [a / "x.xml", b / "x.xml", a / "we ird*name", b / "x.xml__2", a / "mut_00000007"]
+    named = phase2_setup._flat_names(files)
+    assert [n for _, n in named] == ["x.xml", "x.xml__2", "we_ird_name", "x.xml__2__2",
+                                     "mut_00000007"]
+    assert all(_SAFE_NAME_RE.match(n) for _, n in named)
+    assert phase2_setup._flat_names(files) == named          # deterministic
+
+
+def test_online_corpus_keeps_mutation_names_into_the_fixed_corpus(tmp_path):
+    tuning = tmp_path / "tuning"
+    tuning.mkdir()
+    for n in ("mut_00000003", "mut_00000017", "mut_00029440"):
+        (tuning / n).write_bytes(n.encode())
+    env = {"FUZZ_SOURCE_FOLDS_PROFILE_ARTIFACT_DIR": str(tmp_path / "profiles")}
+    combined = phase2_setup._combine_seed_and_mutations(env, tuning, include_seeds=False)
+    fixed = tmp_path / "fixed_corpus"
+    count, capped = phase2_setup._freeze_corpus_snapshot(combined, fixed)
+    assert count == 3 and not capped
+    assert sorted(p.name for p in Path(combined).iterdir()) == \
+        sorted(p.name for p in fixed.iterdir()) == ["mut_00000003", "mut_00000017",
+                                                    "mut_00029440"]
+    assert (fixed / "mut_00000017").read_bytes() == b"mut_00000017"
+
+
+def test_standalone_combine_keeps_seed_names_and_suffixes_a_clashing_mutation(tmp_path):
+    seeds, muts = tmp_path / "seeds", tmp_path / "muts"
+    (seeds / "nested").mkdir(parents=True)
+    muts.mkdir()
+    (seeds / "a.bin").write_bytes(b"s1")
+    (seeds / "nested" / "a.bin").write_bytes(b"s2")
+    (muts / "a.bin").write_bytes(b"m1")
+    (muts / "unit_00000000").write_bytes(b"m2")
+    env = {"FUZZ_SOURCE_FOLDS_PROFILE_ARTIFACT_DIR": str(tmp_path / "profiles"),
+           "FUZZ_SOURCE_FOLDS_CORPUS_DIR": str(seeds)}
+    combined = Path(phase2_setup._combine_seed_and_mutations(env, muts))
+    got = {p.name: p.read_bytes() for p in combined.iterdir()}
+    assert got == {"a.bin": b"s1", "a.bin__2": b"s2", "a.bin__3": b"m1",
+                   "unit_00000000": b"m2"}
+
+
+def test_capped_freeze_is_deterministic_and_keeps_names(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(50):
+        (src / f"seed_name_{i:02d}" if i < 10 else src / f"mut_{i:08d}").write_bytes(b"x")
+    a, b = tmp_path / "a", tmp_path / "b"
+    assert phase2_setup._freeze_corpus_snapshot(src, a, max_units=12) == (12, True)
+    assert phase2_setup._freeze_corpus_snapshot(src, b, max_units=12) == (12, True)
+    names = sorted(p.name for p in a.iterdir())
+    assert names == sorted(p.name for p in b.iterdir())
+    assert set(names) <= {p.name for p in src.iterdir()}
+
+
+
+def test_flat_names_stay_within_the_255_byte_name_limit_and_unique(tmp_path):
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    long = "x" * 255
+    files = [a / long, b / long, c / long]
+    names = [n for _, n in phase2_setup._flat_names(files)]
+    assert names[0] == long and len(set(names)) == 3
+    assert all(len(n.encode()) <= 255 for n in names)
+    assert names[1].endswith("__2") and names[2].endswith("__3")
+    assert [n for _, n in phase2_setup._flat_names(files)] == names
+
+
+def test_skill_flat_names_match_the_harness_rule(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "rfp", "skills/profile-once-fuzz-folds/scripts/real_fuzzer_profile.py")
+    rfp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rfp)
+    long = "y" * 255
+    files = [tmp_path / "a" / long, tmp_path / "b" / long, tmp_path / "c" / "we ird"]
+    assert [n for _, n in rfp.flat_names(files)] == \
+        [n for _, n in phase2_setup._flat_names(files)]

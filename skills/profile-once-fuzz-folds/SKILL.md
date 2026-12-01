@@ -46,11 +46,15 @@ does not get faster.
 
 ## Behavior-Preservation Contract (non-negotiable)
 
-The fuzzer's job is to find real bugs. The asymmetry is absolute:
+The fuzzer's job is to find real bugs:
 
-- Adding crashes (including false positives) is acceptable — they get triaged later.
 - **Making the fuzzed binary crash *less* than the original is never acceptable. No speedup buys it
-  back.**
+  back.** A build that no longer crashes on an input the kept best crashes on hides a bug: mark-best
+  refuses it, and a final build like that rejects the whole round at the host gate.
+- Making it crash *more* is not kept either: a build that crashes on inputs the kept best does not
+  is refused the same way.
+
+In both cases revert or fix the change. Both checks compare the same inputs in the same order.
 
 Apply a fold only if the per-candidate provenance self-audit in
 `references/fuzz_fold_heuristics.md` places it in one of three categories:
@@ -207,6 +211,9 @@ Optional environment:
 - `FUZZ_SOURCE_FOLDS_BASELINE_OUT_DIR` — `/out` of the baseline build the harness profiled; anchors
   the baseline replay time
 - `FUZZ_SOURCE_FOLDS_FIXED_CORPUS_DIR` — the harness-frozen fixed corpus (read it, never write it)
+- `FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR` (online rounds) — all of the round's tuning inputs, read-only,
+  including those that crash the binary the round started with, which are listed in
+  `FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS`
 - `FUZZ_SOURCE_FOLDS_PROFILE_ARTIFACT_DIR` — holds `profile_once/`, the harness-built profile
 - `FUZZ_SOURCE_FOLDS_PREBUILT_CORPUS` — `1` when the harness prebuilt the corpus and profile. They
   are always prebuilt; nothing in this skill builds them
@@ -217,7 +224,8 @@ Optional environment:
 - `FUZZ_SOURCE_FOLDS_VALIDATION_MODE`, `FUZZ_SOURCE_FOLDS_VALIDATE_COMMAND`,
   `FUZZ_SOURCE_FOLDS_BUILD_COMMAND`, `FUZZ_SOURCE_FOLDS_SMOKE_COMMAND`,
   `FUZZ_SOURCE_FOLDS_REPLAY_COMMAND` (acceptance-gate timing vs the kept best),
-  `FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND` (record the current build as the new best),
+  `FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND` (record the current build as the new best, after a
+  two-way crash check against the kept best),
   `FUZZ_SOURCE_FOLDS_WORK_DIR`
 
 Harness-only — they configure how the harness builds the corpus and profile before you start.
@@ -326,6 +334,11 @@ not any other way. (The smoke run inside the step-7 validation gate is not fuzzi
    `BLOCKED_LOW_CONFIDENCE` and stop.
 2. **That snapshot is the fixed corpus for every later step.** The replay-timing gate replays
    exactly it.
+3. When `FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR` is set, use that folder for your own crash and
+   equivalence checks: it also holds the inputs that crash the binary the round started with
+   (listed in `FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS`). The fixed corpus is the filtered set
+   that timing and profiling use. Inputs named in a smoke or mark-best refusal are files in
+   that folder.
 
 ### 4. Read the baseline profile (harness-built, once)
 
@@ -418,7 +431,15 @@ For each variant:
      `speedup_vs_best` is measurably above 1.0 — past run-to-run noise, roughly 1–2% or the observed
      jitter, whichever is larger. On keep, run `FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND` (sandbox:
      `fold-mark-best`) to record this build as the new best; on no improvement, revert this cycle and
-     do **not** mark.
+     do **not** mark. Mark-best first runs a crash check of this build over the round's whole
+     tuning set (unfiltered) and compares it with the kept best on the same inputs in the same
+     order. The mark is refused if this build crashes on inputs the kept best does not, or no
+     longer crashes on inputs the kept best crashes on (a removed crash hides a bug). The reply
+     lists every such input, with sanitizer reports for the first few: this build's for a new
+     crash, the kept best's for a removed one. A refusal means this change is not kept. Revert or
+     fix the change you made since the kept best (earlier kept changes stay), then build, smoke,
+     time and mark again. Smoke warns early about new crashes on its sample the same way, so a
+     crash it shows is your edit's.
    - Otherwise (helper-path fallback): run `replay_timing.py` on the fixed corpus for the optimized
      `/out` (`FUZZ_SOURCE_FOLDS_OUT_DIR`). Keep the fold only if `optimized_median` is measurably
      below `previous_best` by the same margin; on keep set `previous_best = optimized_median`, else

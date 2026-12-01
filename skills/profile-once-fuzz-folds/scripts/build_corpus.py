@@ -72,18 +72,17 @@ def _run(cmd, *, timeout=None) -> subprocess.CompletedProcess:
 
 
 def _flat_copy_corpus(src_dir: str | Path, dst_dir: str | Path) -> int:
-    """Flatten-copy every file under src into dst as unit_XXXXXXXX; return count."""
+    """Flatten-copy every file under src into dst under its own name
+    (rfp.flat_names); return count."""
     src_dir = Path(src_dir)
     dst_dir = Path(dst_dir)
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    count = 0
-    for src_path in sorted(src_dir.rglob("*")):
-        if src_path.is_file():
-            shutil.copy2(src_path, dst_dir / f"unit_{count:08d}")
-            count += 1
-    return count
+    files = [p for p in sorted(src_dir.rglob("*")) if p.is_file()]
+    for src_path, name in rfp.flat_names(files):
+        shutil.copy2(src_path, dst_dir / name)
+    return len(files)
 
 
 def _mount_flags(out_dir, corpus_dir, *, corpus_ro, cpu, memory, shm_size, cpus=None):
@@ -274,8 +273,8 @@ def _sample_units(grow_dir: Path, k: int, seed: int) -> tuple[Path, list[Path]]:
     if sample_dir.exists():
         shutil.rmtree(sample_dir)
     sample_dir.mkdir(parents=True, exist_ok=True)
-    for i, p in enumerate(chosen):
-        shutil.copy2(p, sample_dir / f"unit_{i:08d}")
+    for p, name in rfp.flat_names(chosen):
+        shutil.copy2(p, sample_dir / name)
     return sample_dir, chosen
 
 

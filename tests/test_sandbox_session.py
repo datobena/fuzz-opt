@@ -4,6 +4,8 @@ Until this lands, phase 2 invokes the optimizer with
 `--dangerously-skip-permissions` and the full host environment; every other
 sandbox component exists but nothing routes through it.
 """
+import json
+
 import pytest
 from pathlib import Path
 
@@ -301,6 +303,67 @@ def test_session_uses_the_cpuset_it_is_given(monkeypatch, tmp_path, pertrial_lay
     _run_session(s, tmp_path, agent_cpus="36-39")
     cmd = seen["cmd"]
     assert cmd[cmd.index("--cpuset-cpus") + 1] == "36-39"
+
+
+def test_session_hands_the_broker_its_crash_baseline_sources(monkeypatch, tmp_path,
+                                                             pertrial_layout):
+    """best_seed_dir seeds the timing bar; baseline_out_dir reaches the broker
+    only as the crash checks' last-resort baseline (never seeded into best)."""
+    s, _ = _stub_session(monkeypatch, tmp_path)
+    ctxs = []
+    monkeypatch.setattr(s.broker_mod, "seed_best_dir", lambda ctx: ctxs.append(ctx))
+    _run_session(s, tmp_path, agent_cpus="36-39", baseline_out_dir="/exp/baseline/bin")
+    assert ctxs[0].baseline_out_dir == "/exp/baseline/bin"
+    assert ctxs[0].best_seed_dir == ""
+    assert ctxs[0].crash_corpus_dir == "" and ctxs[0].saved_crashers is None
+
+
+def test_session_hands_the_broker_the_unfiltered_tuning_set_and_its_crash_list(
+        monkeypatch, tmp_path, pertrial_layout):
+    s, _ = _stub_session(monkeypatch, tmp_path)
+    tuning_all = tmp_path / "tuning_all"
+    tuning_all.mkdir()
+    (tuning_all / "mut_1").write_bytes(b"a")
+    lists = tmp_path / "crash_lists.json"
+    lists.write_text(json.dumps({"tuning_all": {"ok": True, "crashers": ["mut_9", "mut_1"]}}))
+    ctxs = []
+    monkeypatch.setattr(s.broker_mod, "seed_best_dir", lambda ctx: ctxs.append(ctx))
+    _run_session(s, tmp_path, agent_cpus="36-39", crash_corpus_dir=str(tuning_all),
+                 crash_list_path=str(lists))
+    assert ctxs[0].crash_corpus_dir == str(tuning_all)
+    assert ctxs[0].saved_crashers == ["mut_1", "mut_9"] and ctxs[0].saved_timeouts == []
+
+
+def test_online_session_mounts_tuning_all_read_only_for_the_agent(monkeypatch, tmp_path,
+                                                                  pertrial_layout):
+    s, seen = _stub_session(monkeypatch, tmp_path)
+    tuning_all = tmp_path / "tuning_all"
+    tuning_all.mkdir()
+    crashers = tmp_path / "tuning_all_crashers.txt"
+    crashers.write_text("mut_9\n")
+    _run_session(s, tmp_path, agent_cpus="36-39", crash_corpus_dir=str(tuning_all),
+                 tuning_all_dir=str(tuning_all), tuning_crashers_file=str(crashers),
+                 base_env={"FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR": str(tuning_all),
+                           "FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS": str(crashers),
+                           "FUZZ_SOURCE_FOLDS_CRASH_CORPUS_DIR": str(tuning_all)})
+    joined = " ".join(seen["cmd"])
+    assert f"-v {tuning_all}:/work/tuning-all:ro" in joined
+    assert f"-v {crashers}:/work/tuning-all-crashers.txt:ro" in joined
+    assert "-e FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR=/work/tuning-all" in joined
+    assert "-e FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS=/work/tuning-all-crashers.txt" in joined
+    assert "FUZZ_SOURCE_FOLDS_CRASH_CORPUS_DIR" not in joined
+    # Filtered copies stay where they were; no gate data is mounted.
+    assert "gate" not in joined
+
+
+def test_standalone_session_mounts_no_tuning_all_and_names_none(monkeypatch, tmp_path,
+                                                                pertrial_layout):
+    s, seen = _stub_session(monkeypatch, tmp_path)
+    _run_session(s, tmp_path, agent_cpus="36-39",
+                 base_env={"FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR": "/stray/host/path"})
+    joined = " ".join(seen["cmd"])
+    assert "tuning-all" not in joined
+    assert "FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR" not in joined
 
 
 class _FakeSampler:

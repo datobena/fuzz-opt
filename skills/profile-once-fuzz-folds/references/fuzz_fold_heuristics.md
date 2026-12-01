@@ -13,8 +13,11 @@ user explicitly expands scope.
 The fuzzer exists to find real bugs. An optimization that makes the fuzzed binary crash **less** than
 the original has destroyed the experiment, even at 100× throughput. The asymmetry is the whole point:
 
-- Adding new or false-positive crashes is acceptable — they get triaged later.
-- Removing or hiding a real crash is **never** acceptable, and no speedup can buy it back.
+- Removing or hiding a real crash is **never** acceptable, and no speedup can buy it back. A build
+  that no longer crashes on an input the kept best crashes on is refused at mark-best, and a final
+  build like that rejects the whole round at the host gate.
+- Adding new or false-positive crashes is not kept either: a build that crashes on inputs the kept
+  best does not (same inputs, same order) is refused the same way.
 
 Guarantee this by construction, not by hope. Apply a fold **only** if it provably falls into one of
 the three categories below. Anything else is out of scope — not "Aggressive", not "document the risk
@@ -509,8 +512,9 @@ Category 1, 2, or 3.
   not fully enumerate that domain. Use sparingly, and say in the report exactly which part of the
   domain is unproven. If the gap is "I only checked the corpus", that is not `Safe*` — it is a
   **REJECT** under Category 2/3, or it needs an adaptive guard.
-- **`Aggressive`** — reserved for a change that can only *add* crashes (false positives, triaged
-  later) while provably never suppressing one and never touching an input-dependent path — for
+- **`Aggressive`** — reserved for a change that can only *add* crashes (false positives; one the
+  kept best does not have is still refused at mark-best and at the host gate) while provably never
+  suppressing one and never touching an input-dependent path — for
   example an added assertion on input-independent state. `Aggressive` never authorizes behavior drift
   on a path that processes fuzzer-derived data.
 

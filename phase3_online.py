@@ -281,6 +281,24 @@ def _copy_units(files, dest: Path) -> None:
         shutil.copy2(f, dest / f.name)
 
 
+def _link_units(files, dest: Path) -> None:
+    """``files`` into ``dest`` as hard links (a copy where linking fails): the
+    filtered sets are subsets of the unfiltered ``*_all`` dirs beside them."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        try:
+            os.link(f, dest / f.name)
+        except OSError:
+            shutil.copy2(f, dest / f.name)
+
+
+# The crash lists prepare_round_corpus saves beside the round's corpus dirs: the
+# previous best's crashers over tuning_all/ and gate_all/, each scanned whole.
+CRASH_LISTS_FILE = "crash_lists.json"
+# The tuning list alone, one name per line, for the agent (mounted read-only).
+TUNING_CRASHERS_FILE = "tuning_all_crashers.txt"
+
+
 def _gate_replay_rate(experiment_dir) -> float | None:
     """Inputs/s the replay gate last measured on this target, or None."""
     try:
@@ -297,18 +315,32 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
     """Prepare a reproducible 75/25 tuning/held-out split of one snapshot.
 
     Partition the seeded permutation BEFORE any filtering: crash removals cannot
-    move inputs between partitions. The tuning prefix drives profiling, internal
-    replay and smoke tests. Only the held-out suffix drives final replay timing.
-    Slow targets use the same sampling fraction of each partition (rounded to
-    whole inputs, with at least one in each); no gate input is exposed to smoke.
-    Only used inputs are crash-filtered, except the legacy full-set option may
-    expand the host's crash check. It never expands the replay timing gate.
+    move inputs between partitions. Slow targets use the same sampling fraction
+    of each partition (rounded to whole inputs, with at least one in each).
+
+    The selected inputs of each partition are staged UNFILTERED -- tuning_all/
+    and gate_all/ -- and the previous best is scanned over each of them WHOLE,
+    separately, never mixed: a crash can depend on what ran before it in a
+    scan (libredwg: a tuning input hid a gate input's crash when both sat in one
+    sorted batch), so a crash list is only valid for the dir, and so the order,
+    it was taken in. The later crash checks -- the agent's mark_best over
+    tuning_all/, the host gate over gate_all/ -- scan those same dirs and
+    compare with these saved lists (CRASH_LISTS_FILE).
+    The filtered tuning/ and gate/ are each ``*_all`` minus that partition's
+    crashers (hard links) and drive profiling/internal replay and the final
+    replay timing; smoke is a sample of the filtered tuning set, not scanned
+    here. ONLINE_GATE_FULL_SET no longer widens anything: no later check reads
+    inputs outside the two selected sets.
 
     Return None on an incomplete filter, a snapshot smaller than two inputs, or
     an empty surviving partition: a round without a real holdout cannot proceed.
     """
     find = find_crashers_fn or afl_replay.find_crashers
     mutations_dir, out_root = Path(mutations_dir), Path(out_root)
+    # A reused online dir must never pair an old crash list with new *_all dirs:
+    # the list goes first and is rewritten only once both scans completed.
+    (out_root / CRASH_LISTS_FILE).unlink(missing_ok=True)
+    (out_root / TUNING_CRASHERS_FILE).unlink(missing_ok=True)
     harvest = sorted(p for p in mutations_dir.iterdir()
                      if p.is_file() and p.stat().st_size > 0)
     if len(harvest) < 2:
@@ -319,43 +351,48 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
     split_at = min(len(permutation) - 1, max(1, 3 * len(permutation) // 4))
     tuning_partition, gate_partition = permutation[:split_at], permutation[split_at:]
 
-    def stage(name, files):
+    def stage(name, files, *, link=False):
         d = out_root / name
         if d.exists():
             shutil.rmtree(d)
-        _copy_units(sorted(files), d)
+        (_link_units if link else _copy_units)(sorted(files), d)
         return d
 
-    scanned, crashers, scan_secs = set(), set(), 0.0
+    scan_secs = 0.0
 
-    def scan(files, name):
+    def scan(d, name):
+        """The previous best over ``d`` whole -> its scan result, or None."""
         nonlocal scan_secs
-        todo = [f for f in files if f.name not in scanned]
-        if not todo:
-            return 0.0
-        d = stage(name, todo)
         r = find(out_dir=previous_best_bin, corpus_dir=d, fuzz_target=fuzz_target,
                  cpu=cpu, image=image, **_san_kw(sanitizer_env))
-        shutil.rmtree(d, ignore_errors=True)
         if not r["ok"]:
             logger.warning("crash filter did not cover the %s set (%s of %s inputs): %s",
                            name, r.get("scanned"), r.get("expected"),
                            (r.get("log") or "")[-400:])
             return None
-        scanned.update(f.name for f in todo)
-        crashers.update(set(r["crashers"]) & {f.name for f in todo})
         scan_secs += r.get("seconds") or 0.0
-        return (r["scanned"] / r["seconds"]) if r.get("seconds") else 0.0
+        return r
 
     frac = float(getattr(config, "ONLINE_SMOKE_FRACTION", 0.05))
-    n_smoke = min(len(tuning_partition), max(1, int(round(frac * len(tuning_partition)))))
-    smoke_files = random.Random(seed + 1).sample(tuning_partition, n_smoke)
-    filter_rate = scan(smoke_files, "scan_smoke")
-    if filter_rate is None:
-        return None
-
-    rate = replay_rate or filter_rate
+    n_smoke = max(1, int(round(frac * len(tuning_partition))))
     budget = int(getattr(config, "PHASE2_REPLAY_BUDGET_SECS", 0))
+    # Rate probe, only while a time budget needs a rate and the replay gate has
+    # not measured one yet: the crash scan of a smoke-sized random sample of
+    # the tuning partition (the sample the old smoke filter scanned), timed.
+    # Its crash results are discarded -- they were taken in another batch, and
+    # filtering only ever uses the whole-dir scans below.
+    filter_rate, probe_secs = None, 0.0
+    if not replay_rate and budget > 0:
+        probe = stage("rate_probe", random.Random(seed + 1).sample(
+            tuning_partition, min(len(tuning_partition), n_smoke)))
+        r = scan(probe, "rate probe")
+        shutil.rmtree(probe, ignore_errors=True)
+        if r is None:
+            return None
+        probe_secs = r.get("seconds") or 0.0
+        filter_rate = (r["scanned"] / r["seconds"]) if r.get("seconds") else 0.0
+
+    rate = replay_rate or filter_rate or 0.0
     manual = int(getattr(config, "PHASE2_REPLAY_MAX_UNITS", 0))
     n_tune = len(tuning_partition)
     if budget > 0 and rate > 0:
@@ -366,54 +403,89 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
     n_gate = min(len(gate_partition), max(1, int(round(sample_fraction * len(gate_partition)))))
     tuning_files = tuning_partition[:n_tune]
     gate_files = gate_partition[:n_gate]
+    if getattr(config, "ONLINE_GATE_FULL_SET", False):
+        logger.warning("ONLINE_GATE_FULL_SET is set but has no effect: the crash "
+                       "filter scans the selected tuning and gate inputs, each "
+                       "set whole and on its own")
 
-    full_set = getattr(config, "ONLINE_GATE_FULL_SET", False)
-    used = list(harvest) if full_set else list(
-        {f.name: f for f in (*tuning_files, *gate_files, *smoke_files)}.values())
-    if scan(used, "scan_rest") is None:
+    tuning_all, gate_all = stage("tuning_all", tuning_files), stage("gate_all", gate_files)
+    t_scan = scan(tuning_all, "tuning")
+    if t_scan is None:
         return None
+    g_scan = scan(gate_all, "gate")
+    if g_scan is None:
+        return None
+    t_crash = sorted(set(t_scan["crashers"]) & {f.name for f in tuning_files})
+    g_crash = sorted(set(g_scan["crashers"]) & {f.name for f in gate_files})
+    # Timeouts are their own result: kept in the sets (as before), and saved
+    # beside the crash lists for the two-way checks.
+    t_tmo = sorted(set(t_scan.get("timeouts") or []) & {f.name for f in tuning_files})
+    g_tmo = sorted(set(g_scan.get("timeouts") or []) & {f.name for f in gate_files})
+    crashers = set(t_crash) | set(g_crash)
 
     keep = lambda fs: [f for f in fs if f.name not in crashers]
-    tuning_files, gate_files = keep(tuning_files), keep(gate_files)
-    smoke_files, used = keep(smoke_files), keep(used)
-    if not tuning_files or not gate_files:
+    tuning_kept, gate_kept = keep(tuning_files), keep(gate_files)
+    if not tuning_kept or not gate_kept:
         logger.warning("crash filtering left no tuning or held-out inputs; skipping round")
         return None
+    tuning = stage("tuning", [tuning_all / f.name for f in tuning_kept], link=True)
+    gate = stage("gate", [gate_all / f.name for f in gate_kept], link=True)
+    # Drawn from the already-filtered tuning set: nothing left to filter.
+    smoke_files = random.Random(seed + 1).sample(
+        tuning_kept, min(len(tuning_kept), n_smoke))
+    smoke = stage("smoke", [tuning_all / f.name for f in smoke_files])
 
-    checked = stage("checked", used)
-    tuning, gate = stage("tuning", tuning_files), stage("gate", gate_files)
-    # If every probe input crashed, smoke still uses only safe tuning inputs.
-    smoke = stage("smoke", smoke_files) if smoke_files else tuning
+    lists = {"binary": str(previous_best_bin)}
+    for key, d, r, names, tmo in (("tuning_all", tuning_all, t_scan, t_crash, t_tmo),
+                                  ("gate_all", gate_all, g_scan, g_crash, g_tmo)):
+        lists[key] = {"dir": str(d), "ok": True, "crashers": names, "timeouts": tmo,
+                      "scanned": r["scanned"], "expected": r["expected"]}
+    lists_path = out_root / CRASH_LISTS_FILE
+    _write_json(str(lists_path), lists)
+    # The agent's copy of the tuning list only (mounted read-only beside
+    # tuning_all/): never the gate list.
+    tuning_crashers_file = out_root / TUNING_CRASHERS_FILE
+    tuning_crashers_file.write_text("".join(f"{n}\n" for n in t_crash))
     manifest = {
         "seed": seed, "partition_rule": "seeded-shuffle-75-prefix-25-suffix",
         "tuning_partition": [f.name for f in tuning_partition],
         "gate_partition": [f.name for f in gate_partition],
         "sample_fraction": sample_fraction,
         "tuning_selected_count": n_tune, "gate_selected_count": n_gate,
-        "tuning_inputs": [f.name for f in tuning_files],
-        "gate_inputs": [f.name for f in gate_files],
-        "smoke_inputs": sorted(f.name for f in smoke_files) if smoke_files else
-                        [f.name for f in tuning_files],
+        "tuning_inputs": [f.name for f in tuning_kept],
+        "gate_inputs": [f.name for f in gate_kept],
+        "smoke_inputs": sorted(f.name for f in smoke_files),
         "crashers_removed": sorted(crashers),
+        "tuning_all_crashers": t_crash, "gate_all_crashers": g_crash,
+        "tuning_all_timeouts": t_tmo, "gate_all_timeouts": g_tmo,
     }
     manifest_path = out_root / "split_manifest.json"
     _write_json(str(manifest_path), manifest)
-    gate_overlap = len({f.name for f in tuning_files} & {f.name for f in gate_files})
+    gate_overlap = len({f.name for f in tuning_kept} & {f.name for f in gate_kept})
 
     return {
-        "checked": str(checked), "tuning": str(tuning), "gate": str(gate),
-        "smoke": str(smoke), "split_manifest": str(manifest_path), "split_seed": seed,
+        "tuning": str(tuning), "gate": str(gate), "smoke": str(smoke),
+        "tuning_all": str(tuning_all), "gate_all": str(gate_all),
+        "tuning_all_crashers": t_crash, "gate_all_crashers": g_crash,
+        "tuning_all_timeouts": t_tmo, "gate_all_timeouts": g_tmo,
+        "crash_lists": str(lists_path),
+        "tuning_all_crashers_file": str(tuning_crashers_file),
+        "split_manifest": str(manifest_path), "split_seed": seed,
         "tuning_partition_count": len(tuning_partition),
         "gate_partition_count": len(gate_partition), "sample_fraction": sample_fraction,
         "tuning_selected_count": n_tune, "gate_selected_count": n_gate,
         "harvested": len(harvest), "crashers_removed": len(crashers),
         "crashers": sorted(crashers)[:50],
-        "checked_count": len(used), "tuning_count": len(tuning_files),
-        "gate_count": len(gate_files), "gate_overlap_with_tuning": gate_overlap,
-        "smoke_count": len(smoke_files) if smoke_files else len(tuning_files),
+        "checked_count": len(tuning_files) + len(gate_files),
+        "tuning_count": len(tuning_kept),
+        "gate_count": len(gate_kept), "gate_overlap_with_tuning": gate_overlap,
+        "smoke_count": len(smoke_files),
         "units_per_s": round(rate, 2),
-        "rate_source": "gate" if replay_rate else "smoke-filter",
-        "filter_units_per_s": round(filter_rate, 2), "budget_secs": budget,
+        "rate_source": ("gate" if replay_rate else
+                        "probe" if filter_rate is not None else "none"),
+        "filter_units_per_s": round(filter_rate, 2) if filter_rate is not None else None,
+        "probe_seconds": round(probe_secs, 2),
+        "budget_secs": budget,
         "filter_seconds": round(scan_secs, 2),
     }
 
@@ -1309,6 +1381,107 @@ def _carry_forward_agent_memory(online_dir: str, iter_n: int) -> bool:
     return False
 
 
+def _gate_crash_check(ctx: RoundContext, iter_n: int, round_corpus: dict,
+                      opt_bin_dir: str, diff_dir: str, sanitizer_env) -> tuple[dict, dict | None]:
+    """The host gate's crash check -> (provenance record, rejection or None).
+
+    Two-way, over this round's UNFILTERED gate set (gate_all/), against the
+    crash list the filter saved for that dir: the new build is scanned once;
+    only a difference rescans the previous best (the round's starting binary)
+    over the same dir, and the decision rests on that rescan
+    (broker.differential_crash_scan). A confirmed new crash rejects the round
+    (new_crashes), a confirmed removed crash too (removed_crashes: it hides a
+    bug); an unresolvable difference fails the check (crash_check_failed). The
+    scans and the sanitizer reports of a failure run inside the crash_check
+    ledger row. crash_check.json records every list the decision rests on.
+    """
+    image = prework_image_for(ctx.entry)
+    gate_dir, saved = round_corpus["gate_all"], list(round_corpus["gate_all_crashers"])
+    saved_tmo = list(round_corpus.get("gate_all_timeouts") or [])
+    rej = None
+    with cpu_ledger.timed("crash_check", cores=1):
+        d = afl_replay.find_new_crashers(
+            out_dir=opt_bin_dir, old_out_dir=ctx.previous_best_bin, corpus_dir=gate_dir,
+            saved_old=saved, saved_timeouts=saved_tmo, fuzz_target=ctx.fuzz_target,
+            cpu=ctx.profile_cpu, image=image, sanitizer_env=sanitizer_env)
+        if d["crashed"] or not d["ok"]:
+            rej = _gate_crash_rejection(ctx, gate_dir, d, opt_bin_dir, diff_dir, image,
+                                        sanitizer_env)
+    scan, old = d["candidate"], d["old"]
+    _write_json(os.path.join(diff_dir, "crash_check.json"), {
+        "gate_dir": gate_dir, "new_bin": opt_bin_dir,
+        "previous_best_bin": ctx.previous_best_bin, "saved": d["saved"],
+        "saved_timeouts": d["saved_timeouts"],
+        "new_build_crashers": scan["crashers"],
+        "new_build_timeouts": scan.get("timeouts") or [], "new_build_scan_ok": scan["ok"],
+        "previous_best_rescan": None if old is None else old["crashers"],
+        "previous_best_rescan_timeouts": None if old is None else old.get("timeouts") or [],
+        "previous_best_rescan_ok": None if old is None else old["ok"],
+        "new": d["new_only"], "removed": d["removed"], "unresolved": d["unresolved"],
+        # Every input that timed out on either binary, with both states: left
+        # out of the decision unless the previous best crashed on it.
+        "timeouts": d["timeouts"],
+        "drift": d["drift"], "ok": d["ok"], "crashed": d["crashed"]})
+    record = {k: scan[k] for k in ("ok", "scanned", "expected")}
+    record.update({
+        "crashers": scan["crashers"][:50], "crash_count": len(scan["crashers"]),
+        "saved_crash_count": len(saved),
+        # The previous best's rescan of the same dir (None: the new build matched
+        # the saved list, or its own scan stopped early).
+        "previous_best": None if old is None else {
+            "ok": old["ok"], "scanned": old["scanned"], "expected": old["expected"],
+            "crashers": old["crashers"][:50], "crash_count": len(old["crashers"])},
+        "new_crashers": d["new_only"][:50], "new_crash_count": len(d["new_only"]),
+        "removed_crashers": d["removed"][:50], "removed_crash_count": len(d["removed"]),
+        "timeout_count": len(scan.get("timeouts") or []),
+        "timeout_involved_count": len(d["timeouts"]),
+    })
+    logger.info("online round %d: crash check %s (%d of %d inputs crash, %d saved, "
+                "%d new, %d removed)", iter_n, "FAILED" if rej else "passed",
+                len(scan["crashers"]), scan["expected"], len(saved),
+                len(d["new_only"]), len(d["removed"]))
+    return record, rej
+
+
+def _gate_crash_rejection(ctx, gate_dir, d, opt_bin_dir, diff_dir, image,
+                          sanitizer_env) -> dict:
+    """The rejection for a failed gate-set comparison; for confirmed crashes
+    also new_crashes.txt / removed_crashes.txt with sanitizer reports (the new
+    build's for new crashes, the previous best's for removed ones)."""
+    if d["crashed"]:
+        new, removed, expected = d["new_only"], d["removed"], d["candidate"]["expected"]
+        if new:
+            report = afl_replay.crash_report(
+                out_dir=opt_bin_dir, corpus_dir=gate_dir, fuzz_target=ctx.fuzz_target,
+                cpu=ctx.profile_cpu, image=image, names=new, **_san_kw(sanitizer_env))
+            with open(os.path.join(diff_dir, "new_crashes.txt"), "w") as f:
+                f.write(f"{len(new)} of {expected} inputs crash the new build and not "
+                        f"the previous best:\n" + "\n".join(new) + "\n\n" + report)
+        if removed:
+            report = afl_replay.crash_report(
+                out_dir=ctx.previous_best_bin, corpus_dir=gate_dir,
+                fuzz_target=ctx.fuzz_target, cpu=ctx.profile_cpu, image=image,
+                names=removed, **_san_kw(sanitizer_env))
+            with open(os.path.join(diff_dir, "removed_crashes.txt"), "w") as f:
+                f.write(f"{len(removed)} of {expected} inputs crash the previous best "
+                        f"and not the new build -- a removed crash hides a bug:\n"
+                        + "\n".join(removed)
+                        + "\n\nSanitizer reports of the previous best:\n" + report)
+        parts = ([f"{len(new)} inputs crash the new build but not the previous best"]
+                 if new else []) + (
+                [f"{len(removed)} inputs crash the previous best but not the new build"]
+                if removed else [])
+        return {"stage": "removed_crashes" if removed else "new_crashes",
+                "reason": "; ".join(parts)}
+    scan_k, prev_k = d["candidate"], d["old"]
+    return {"stage": "crash_check_failed",
+            "reason": (f"crash check ran {scan_k['scanned']} of {scan_k['expected']} "
+                       f"inputs" if not scan_k["ok"] else
+                       f"{len(d['unresolved'])} differences from the previous best's "
+                       f"crash list could not be checked: its rescan ran "
+                       f"{prev_k['scanned']} of {prev_k['expected']} inputs")}
+
+
 def _record_ledger(ctx: RoundContext, iter_n, diff_dir, outcome, speedup):
     diff_path = os.path.join(diff_dir, "optimization.diff")
     diff_text = ""
@@ -1723,8 +1896,20 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
         # this and skips the re-fuzz.
         env["FUZZ_SOURCE_FOLDS_PREBUILT_MUTATIONS"] = live_mutations
     if round_corpus:
-        # Host-side only (not on the agent env allowlist): the broker's smoke set.
+        # Host-side only (not on the agent env allowlist): the broker's smoke set,
+        # and the unfiltered tuning set + the previous best's crash list there
+        # for the two-way keep-time crash check.
         env["FUZZ_SOURCE_FOLDS_SMOKE_CORPUS_DIR"] = round_corpus["smoke"]
+        if round_corpus.get("tuning_all"):
+            env["FUZZ_SOURCE_FOLDS_CRASH_CORPUS_DIR"] = round_corpus["tuning_all"]
+            env["FUZZ_SOURCE_FOLDS_CRASH_LIST"] = round_corpus.get("crash_lists", "")
+            # Agent-facing (allowlisted; the session mounts both read-only and
+            # rewrites these to the in-container paths): the same unfiltered
+            # tuning set, and its crashers on the round's starting binary.
+            env["FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR"] = round_corpus["tuning_all"]
+            if round_corpus.get("tuning_all_crashers_file"):
+                env["FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS"] = \
+                    round_corpus["tuning_all_crashers_file"]
     # Host-side only, like the smoke set: seed the broker's kept-best binary from
     # the round's previous best, so the agent's fold-replay-time acceptance gate
     # compares against the same binary the host replay gate uses as its baseline.
@@ -1853,47 +2038,22 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
                 baseline_bin_dir=ctx.previous_best_bin, optimized_bin_dir=opt_bin_dir)
     crash_check = None
     if optimization_ready and round_corpus:
-        # Final validation uses only held-out gate inputs. Tuning and smoke
-        # inputs were already exercised during optimization. Gate inputs were
-        # crash-filtered against the previous best before the agent started.
-        with cpu_ledger.timed("crash_check", cores=1):
-            scan = afl_replay.find_crashers(
-                out_dir=opt_bin_dir, corpus_dir=round_corpus["gate"],
-                fuzz_target=ctx.fuzz_target, cpu=ctx.profile_cpu,
-                image=prework_image_for(ctx.entry), **_san_kw(sanitizer_env))
-        crash_check = {k: scan[k] for k in ("ok", "scanned", "expected")}
-        crash_check["crashers"] = scan["crashers"][:50]
-        crash_check["crash_count"] = len(scan["crashers"])
-        if scan["crashers"]:
-            report = afl_replay.crash_report(
-                out_dir=opt_bin_dir, corpus_dir=round_corpus["gate"],
-                fuzz_target=ctx.fuzz_target, cpu=ctx.profile_cpu,
-                image=prework_image_for(ctx.entry), names=scan["crashers"],
-                **_san_kw(sanitizer_env))
-            with open(os.path.join(diff_dir, "new_crashes.txt"), "w") as f:
-                f.write(f"{len(scan['crashers'])} of {scan['expected']} inputs crash "
-                        f"the new build and not the previous best:\n"
-                        + "\n".join(scan["crashers"]) + "\n\n" + report)
+        # Final validation uses only held-out gate inputs: this round's set,
+        # unfiltered, compared two-way with the crash list saved for that exact
+        # dir (_gate_crash_check), before the replay gate times it.
+        crash_check, crash_rej = _gate_crash_check(
+            ctx, iter_n, round_corpus, opt_bin_dir, diff_dir, sanitizer_env)
+        if crash_rej:
             optimization_ready = False
-            opt_rej = {"stage": "new_crashes",
-                       "reason": f"{len(scan['crashers'])} inputs crash the new "
-                                 f"build but not the previous best"}
-        elif not scan["ok"]:
-            optimization_ready = False
-            opt_rej = {"stage": "crash_check_failed",
-                       "reason": f"crash check ran {scan['scanned']} of "
-                                 f"{scan['expected']} inputs"}
-        logger.info("online round %d: crash check %s (%d of %d inputs crash)",
-                    iter_n, "FAILED" if not optimization_ready else "passed",
-                    crash_check["crash_count"], scan["expected"])
+            opt_rej = crash_rej
     if optimization_ready:
         # The replay gate times both binaries on ctx.profile_cpu, one core each,
         # run sequentially -- so its core-seconds are its wall-seconds.
         #
         # Online rounds already sized their corpus, so the gate never shrinks it
         # again (cap=False). It times only the held-out suffix, sampled by
-        # the same fraction as the tuning prefix. ONLINE_GATE_FULL_SET affects
-        # pre-optimization crash filtering only, not either final gate check.
+        # the same fraction as the tuning prefix, crash-filtered (gate/, not
+        # gate_all/): timing runs on inputs neither binary crashes on.
         gate_corpus = None
         if round_corpus:
             gate_corpus = round_corpus["gate"]
@@ -1911,6 +2071,7 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
             baseline_bin_dir=ctx.previous_best_bin, optimized_bin_dir=opt_bin_dir)
         opt_rej = opt_rej or replay_rej
 
+
     if optimization_ready:
         outcome = "kept"
     elif opt_rej and opt_rej.get("stage") == "source_scope":
@@ -1919,6 +2080,8 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
         outcome = "rejected-removed-bug"
     elif opt_rej and opt_rej.get("stage") == "new_crashes":
         outcome = "rejected-new-crashes"
+    elif opt_rej and opt_rej.get("stage") == "removed_crashes":
+        outcome = "rejected-removed-crashes"
     elif opt_rej and opt_rej.get("stage") == "crash_check_failed":
         outcome = "crash-check-failed"
     elif not opt_applied:

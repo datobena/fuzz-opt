@@ -1353,9 +1353,38 @@ def _augment_corpus_with_mutations(env: dict[str, str], fuzz_target: str) -> str
     return _combine_seed_and_mutations(env, Path(frozen_dir))
 
 
+# Characters a flattened input name keeps: the set the broker names crashing
+# inputs in (sandbox.broker._SAFE_NAME_RE). Any other becomes "_".
+_UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.,:+=-]")
+_NAME_MAX = 255                         # bytes in one file name (Linux NAME_MAX)
+
+
+def _flat_names(files) -> list[tuple[Path, str]]:
+    """Each file with the flat name it is copied under: its OWN name (unsafe
+    characters as "_"), plus a "__2", "__3", ... suffix only where an earlier
+    file already took that name. Deterministic in ``files`` order, so an input
+    keeps one name from the round's corpus through every copy, crash scan and
+    report. (Corpora used to be renumbered seed_/mut_/unit_ at each copy, so a
+    reported input name matched nothing the agent could see.)"""
+    used, out = set(), []
+    for p in files:
+        base = _UNSAFE_NAME_CHARS.sub("_", p.name)
+        # ASCII after the substitution, so characters are bytes: cut the base so
+        # base + suffix stays within the 255-byte filename limit.
+        name, k = base[:_NAME_MAX], 1
+        while name in used:
+            k += 1
+            suffix = f"__{k}"
+            name = base[:_NAME_MAX - len(suffix)] + suffix
+        used.add(name)
+        out.append((p, name))
+    return out
+
+
 def _combine_seed_and_mutations(env: dict[str, str], mutations_dir: Path,
                                 *, include_seeds: bool = True) -> str | None:
-    """Flatten supplied seeds + mutations for profiling and internal replay.
+    """Flatten supplied seeds + mutations for profiling and internal replay,
+    each under its own name (_flat_names; seeds keep theirs on a clash).
 
     The online loop supplies only its tuning partition. Its final host replay
     gate uses a separate held-out partition that never enters this directory.
@@ -1374,16 +1403,11 @@ def _combine_seed_and_mutations(env: dict[str, str], mutations_dir: Path,
     if combined.exists():
         shutil.rmtree(combined, ignore_errors=True)
     combined.mkdir(parents=True, exist_ok=True)
-    n = 0
-    if seed_dir:
-        for p in sorted(Path(seed_dir).rglob("*")):
-            if p.is_file():
-                shutil.copy2(p, combined / f"seed_{n:08d}")
-                n += 1
-    m = 0
-    for p in mut_files:
-        shutil.copy2(p, combined / f"mut_{m:08d}")
-        m += 1
+    seed_files = ([p for p in sorted(Path(seed_dir).rglob("*")) if p.is_file()]
+                  if seed_dir else [])
+    for src, name in _flat_names(seed_files + mut_files):
+        shutil.copy2(src, combined / name)
+    n, m = len(seed_files), len(mut_files)
     logger.info("Phase-2 combined corpus: %d seeds + %d mutations = %d files (%s)",
                 n, m, n + m, combined)
     env["FUZZ_SOURCE_FOLDS_CORPUS_DIR"] = str(combined)
@@ -2040,11 +2064,14 @@ def _freeze_corpus_snapshot(
     under the cap.
 
     The prefix is chosen by a deterministic shuffle rather than the directory
-    walk. Unit names are assigned in walk order (seed_* then mut_*), so a plain
-    truncation would replay only seeds and never a mutation -- measuring a fold
-    on inputs the fuzzer no longer spends its time in. Seeding the shuffle with
-    BASE_SEED keeps the choice reproducible across the baseline and optimized
-    passes and across re-runs.
+    walk. The walk is sorted by name, so a plain truncation would replay only
+    the inputs whose names sort first -- e.g. all seeds and never a mutation --
+    measuring a fold on inputs the fuzzer no longer spends its time in. Seeding
+    the shuffle with BASE_SEED keeps the choice reproducible across the
+    baseline and optimized passes and across re-runs.
+
+    Every input keeps its own name (_flat_names), so names in crash reports
+    match the corpus the snapshot was taken from.
 
     Both binaries always replay the SAME capped set, so the measurement stays
     apples-to-apples; the caller marks it partial so the rate-normalised
@@ -2067,11 +2094,9 @@ def _freeze_corpus_snapshot(
             "deterministic sample; measurement reported as partial",
             len(files), len(list(source_dir.rglob("*"))))
 
-    count = 0
-    for src_path in files:
-        shutil.copy2(src_path, dest_dir / f"unit_{count:08d}")
-        count += 1
-    return count, capped
+    for src_path, name in _flat_names(files):
+        shutil.copy2(src_path, dest_dir / name)
+    return len(files), capped
 
 
 def _is_source_or_header_file(path: Path) -> bool:
@@ -2577,11 +2602,27 @@ def _make_apply_fuzz_source_folds_prompt_with_mode(
         )
         validation_lines.append(
             "The smoke command runs your build on a sample of the fuzzer's own "
-            "inputs. Inputs that crash the round-start binary were removed first, "
-            "so if smoke reports a crash, your edit caused it: read the sanitizer "
-            "report it prints, then fix or revert that fold. For online rounds, "
-            "after you finish the host checks the final build for crashes on "
-            "the held-out gate inputs before deployment.",
+            "inputs and reports only crashes the kept best does not have on the "
+            "same inputs in the same order, so if smoke reports a crash, your "
+            "edit caused it: read the sanitizer report it prints, then fix or "
+            "revert that fold. Recording a build as the new best "
+            "(FUZZ_SOURCE_FOLDS_MARK_BEST_COMMAND) first runs a crash check over "
+            "the round's whole tuning set against the kept best, and refuses a "
+            "build that crashes on inputs the kept best does not, or no longer "
+            "crashes on inputs the kept best crashes on (a removed crash hides a "
+            "bug). If it refuses, revert or fix the change you made since the "
+            "kept best (earlier kept changes stay). For online rounds, after you "
+            "finish the host checks the final build the same way on the "
+            "held-out gate inputs before deployment.",
+        )
+        validation_lines.append(
+            "When FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR is set, use that folder for "
+            "your own crash and equivalence checks: it holds all of the round's "
+            "tuning inputs, including those that crash the binary the round "
+            "started with (listed in FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS). "
+            "FUZZ_SOURCE_FOLDS_FIXED_CORPUS_DIR is the filtered set that timing "
+            "and profiling use. Inputs named in a smoke or mark-best refusal are "
+            "files in that folder.",
         )
         validation_lines.append(
             "Treat those commands as the real historical-image build/smoke "
@@ -2983,6 +3024,21 @@ def _invoke_agent_sandboxed(
         # against the SAME binary the host replay gate uses as baseline. Host-side
         # only, like the smoke set -- a host path, never on the agent allowlist.
         best_seed_dir=env.get("FUZZ_SOURCE_FOLDS_BEST_BIN_DIR", ""),
+        # The untouched baseline /out (standalone: experiment/baseline/bin;
+        # online: the previous best). Only the broker's crash checks use it, as
+        # their baseline when nothing better exists -- standalone phase 2 sets
+        # no BEST_BIN_DIR. Host-side, like the seed.
+        baseline_out_dir=env.get("FUZZ_SOURCE_FOLDS_BASELINE_OUT_DIR", ""),
+        # Online rounds: the round's unfiltered tuning set and the previous
+        # best's crash list there (phase3_online.prepare_round_corpus), for the
+        # two-way keep-time crash check. Host-side only, never on the agent
+        # allowlist.
+        crash_corpus_dir=env.get("FUZZ_SOURCE_FOLDS_CRASH_CORPUS_DIR", ""),
+        crash_list_path=env.get("FUZZ_SOURCE_FOLDS_CRASH_LIST", ""),
+        # The same unfiltered tuning set and its crasher list, mounted read-only
+        # for the agent (its allowlisted vars are rewritten to the mounts).
+        tuning_all_dir=env.get("FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR", ""),
+        tuning_crashers_file=env.get("FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS", ""),
         agent_cpus=agent_cpus,
         source_guard=source_scope.current_guard(),
         # Upstream targets (phase3_online.upstream_round_env): the build's

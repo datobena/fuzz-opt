@@ -504,6 +504,14 @@ def install_launcher_cleanup(experiment_id: str = "") -> None:
         signal.signal(signum, functools.partial(_on_launcher_signal, prev=prev))
 
 
+def _saved_tuning_lists(crash_list_path: str) -> dict:
+    """BrokerContext kwargs: the filter's crash and timeout lists over the
+    round's unfiltered tuning set (None each when there are none to load)."""
+    lists = broker_mod.load_crash_list(crash_list_path, "tuning_all")
+    return ({"saved_crashers": lists[0], "saved_timeouts": lists[1]} if lists
+            else {"saved_crashers": None, "saved_timeouts": None})
+
+
 def run_sandboxed_optimizer(
     *, source_dir: str, profile_dir: str, out_dir: str, corpus_dir: str,
     image: str, fuzz_target: str, project: str, prompt: str,
@@ -511,6 +519,8 @@ def run_sandboxed_optimizer(
     base_env: dict | None = None, harness: str = "", model: str = "",
     effort: str = "", ccache_dir: str = "", smoke_corpus_dir: str = "",
     best_seed_dir: str = "", agent_cpus: str | None = None, source_guard=None,
+    baseline_out_dir: str = "", crash_corpus_dir: str = "", crash_list_path: str = "",
+    tuning_all_dir: str = "", tuning_crashers_file: str = "",
     sanitizer: str = "address", language: str = "c++",
     sanitizer_env: dict | None = None,
 ) -> dict:
@@ -586,6 +596,13 @@ def run_sandboxed_optimizer(
         corpus_dir=corpus_dir, fuzz_target=fuzz_target, project=project,
         cpu=cpu, audit_log=audit_log or str(session_dir / "broker_audit.log"),
         best_dir=best_dir, best_seed_dir=best_seed_dir,
+        # The untouched baseline /out: the crash checks' last-resort baseline
+        # only (broker._crash_baseline_dir), never the timing bar.
+        baseline_out_dir=baseline_out_dir,
+        # Online rounds: the unfiltered tuning set mark_best crash-checks over
+        # (two-way) and the previous best's saved crash list there.
+        crash_corpus_dir=crash_corpus_dir,
+        **_saved_tuning_lists(crash_list_path if crash_corpus_dir else ""),
         # Host-side only: the trial's ccache (FuzzBench, verified targets).
         ccache_dir=ccache_dir,
         # Online rounds: the crash-filtered mutation sample `smoke` runs on.
@@ -676,6 +693,12 @@ def run_sandboxed_optimizer(
         )
 
         env = build_agent_env({**(base_env or {}), **build_sandbox_validation_env()})
+        # The unfiltered tuning set and its crasher list exist for the agent only
+        # where they are mounted; a path naming nothing would mislead it.
+        if not tuning_all_dir:
+            env.pop("FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR", None)
+        if not tuning_crashers_file:
+            env.pop("FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS", None)
         # Proxy settings are not part of the FUZZ_SOURCE_FOLDS allowlist -- they are
         # sandbox plumbing, added after scrubbing. NO_PROXY keeps the broker socket
         # and loopback off the proxy path.
@@ -700,6 +723,8 @@ def run_sandboxed_optimizer(
             sock=sock_path, network=network, env=env,
             skill=skill_dir, skill_name=skill_name, harness=harness,
             transcripts=str(transcripts_dir),
+            # Online rounds: the unfiltered tuning set + its crasher list, read-only.
+            tuning_all=tuning_all_dir, tuning_crashers=tuning_crashers_file,
             # Off the trial and profile cores (resolve_agent_cpus).
             cpus=agent_cpus,
             # So every exit path below can find and remove it.

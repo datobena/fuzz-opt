@@ -4,6 +4,12 @@
 Call this only after a successful fold-build, a clean fold-smoke, and a
 fold-replay-time whose speedup_vs_best cleared the noise margin -- in that order,
 with no build since. The broker refuses it otherwise.
+
+Before keeping the build, the broker crash-checks it against the kept best (same
+inputs, same order; online, over the round's whole tuning set). It is refused if it
+crashes on inputs the kept best does not, or no longer crashes on inputs the kept
+best crashes on (a removed crash hides a bug), with those inputs and sanitizer
+reports: revert or fix the change since the kept best; earlier kept changes stay.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

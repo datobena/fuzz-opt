@@ -15,9 +15,11 @@ Two invariants make this a boundary rather than a suggestion:
   2. Build and smoke logs reach the agent as they are, sanitizer reports
      included, cut only to their tail (LOG_TAIL_CHARS) so a multi-megabyte
      compile log cannot flood its context. Showing the agent a bug is fine: a
-     smoke crash comes from inputs that did NOT crash the round-start binary
-     (the orchestrator removes those first), so it is the agent's own edit. The
-     full output is kept host-side in an audit log.
+     smoke or mark_best crash is reported only when the kept best does NOT
+     crash on that input in the same scan order (differential_crash_scan), so
+     it is the agent's own edit; online, mark_best also reports a crash the
+     kept best has and the edit removed, with the kept best's report. The full
+     output is kept host-side in an audit log.
 """
 from __future__ import annotations
 
@@ -57,7 +59,8 @@ REPLAY_TIMEOUT_SECS = 3600
 # Tail of a build/smoke log returned to the agent. Errors sit at the end of a
 # build log; the head is configure noise.
 LOG_TAIL_CHARS = 40000
-# Crashing inputs re-run for a full sanitizer report, per smoke or gate check.
+# Crashing inputs re-run for a full sanitizer report, per smoke, mark_best or
+# gate check. Caps the traces only: every crasher is still named.
 MAX_CRASH_REPORTS = 3
 # How often serve() looks up from accept() to see whether its session ended.
 ACCEPT_POLL_SECS = 0.5
@@ -97,6 +100,24 @@ class BrokerContext:
     # best (the harness-side measure_binary/find_crashers callers, which never mark).
     best_dir: str = ""
     best_seed_dir: str = ""
+    # The untouched baseline build's /out (FUZZ_SOURCE_FOLDS_BASELINE_OUT_DIR):
+    # standalone phase 2, experiment/baseline/bin; online, the round's previous
+    # best (= best_seed_dir). Used ONLY as the crash checks' last-resort
+    # baseline (_crash_baseline_dir) -- never as the timing bar, never seeded
+    # into best_dir.
+    baseline_out_dir: str = ""
+    # Online rounds: the round's UNFILTERED tuning set (tuning_all/) that
+    # mark_best crash-checks over, and the crashers the kept best has there --
+    # first the host filter's scan of the previous best over that same dir
+    # (load_crash_list), then kept current: the kept best's rescan when it
+    # drifts, the candidate's list once a build is kept. With a dir the keep-time
+    # check is two-way (new AND removed crashes). Empty -> the one-way check over
+    # corpus_dir (standalone phase 2). None list -> always rescan the kept best.
+    crash_corpus_dir: str = ""
+    saved_crashers: list | None = None
+    # The kept best's timeouts over crash_corpus_dir, kept the same way: they
+    # decide nothing alone, but excuse a candidate crash there (not new).
+    saved_timeouts: list | None = None
     # FuzzBench targets on the ccache verified list: THIS trial's own ccache (main +
     # cmplog builds) (prework/fb_ccache.py). Empty -> uncached, the command is unchanged.
     ccache_dir: str = ""
@@ -119,6 +140,12 @@ class BrokerContext:
     # then a replay_time -- in that order, with no build since (a build replaces
     # /out, so it resets the other two).
     best_ready: bool = field(default=False, repr=False)
+    # best_dir holds a binary the crash checks may compare against: the seed (the
+    # round's previous best) or a build that passed mark_best. NOT a first build
+    # _capture_best took after a failed or absent seed -- it may carry the
+    # agent's own edits, and a build compared with itself hides every crash it
+    # added (_crash_baseline_dir).
+    best_trusted: bool = field(default=False, repr=False)
     built_ok: bool = field(default=False, repr=False)
     smoked_ok: bool = field(default=False, repr=False)
     replayed_ok: bool = field(default=False, repr=False)
@@ -537,7 +564,7 @@ def seed_best_dir(ctx: BrokerContext) -> None:
         return
     try:
         _copy_tree(ctx.best_seed_dir, ctx.best_dir)
-        ctx.best_ready = True
+        ctx.best_ready = ctx.best_trusted = True
         logger.info("seeded kept-best binary from %s", ctx.best_seed_dir)
     except OSError as e:
         logger.warning("could not seed kept-best binary (%s); the first build "
@@ -558,6 +585,8 @@ def _capture_best(ctx: BrokerContext) -> None:
         return
     try:
         _copy_tree(ctx.out_dir, ctx.best_dir)
+        # A timing bar only: best_trusted stays False, so the crash checks do
+        # not compare against what may be the agent's own edited build.
         ctx.best_ready = True
         logger.info("captured the first build as the kept-best binary into %s",
                     ctx.best_dir)
@@ -565,15 +594,42 @@ def _capture_best(ctx: BrokerContext) -> None:
         logger.warning("could not capture the first build as kept-best (%s)", e)
 
 
+# Turns afl-showmap's per-input stdout (AFL_PRINT_FILENAMES + the non-quiet
+# result lines) into one CRASHER/TIMEOUT line per such input, a SCANNED count
+# and a PROCESSED count. "Processing /corpus/<name>" precedes each run; AFL's
+# own verdict follows it: "+++ Program timed off +++" (its timeout) or "+++
+# Program killed by signal N +++" (a crash -- a memory-limit SIGKILL included).
+# Completion is proven, not assumed: SCANNED counts "-- Program output ends --"
+# (printed only once a run has finished, before its verdict), and PROCESSED is
+# afl-showmap's closing "Processed N input files." (AFL++ 4.21a, 4.34a and 5.02c
+# alike), -1 when it never got there. An input whose run never finished --
+# afl-showmap dying on it -- is therefore never taken for a clean run. Colour
+# codes may share a line with the next line's text, so nothing is anchored.
+_SCAN_PARSE_AWK = (
+    "awk '/Processing \\/corpus\\//{sub(/.*Processing \\/corpus\\//,\"\"); cur=$0; next} "
+    "/-- Program output ends --/{ends++; next} "
+    "/[+][+][+] Program timed off/{if (cur != \"\") print \"TIMEOUT \" cur; next} "
+    "/[+][+][+] Program killed by signal/{if (cur != \"\") print \"CRASHER \" cur; next} "
+    "/Processed [0-9]+ input files/{if (match($0, /Processed [0-9]+ input files/)) "
+    "processed = substr($0, RSTART + 10, RLENGTH - 22) + 0; next} "
+    "END{print \"SCANNED \" ends+0; print \"PROCESSED \" (processed == \"\" ? -1 : processed)}' "
+    "/tmp/showmap.out")
+
+
 def _crash_scan_command(ctx: BrokerContext, out_dir: str, corpus_dir: str) -> list[str]:
     """Run every input in ``corpus_dir`` once through the forkserver and name the
-    ones that crash.
+    ones that crash and the ones that time out, in ONE pass.
 
-    afl-showmap's cmin mode (-Z) writes one map file per input; with
-    AFL_CMIN_CRASHES_ONLY=1 the file is EMPTY unless that input crashed, so the
-    non-empty files name the crashers (same behaviour in AFL++ 4.03a and 5.02c).
-    Timeouts also get an empty file, so a hang is not reported as a crash. The
-    file count proves the scan really ran over the whole set -- the old
+    afl-showmap's quiet modes (-Z cmin, -C, -q) record no per-input timeout
+    (-Z with AFL_CMIN_CRASHES_ONLY gives timeouts and clean runs the same empty
+    map), so the scan runs it non-quiet over a map dir: AFL_PRINT_FILENAMES
+    names each input before its run and afl-showmap prints AFL's own verdict
+    after it (_SCAN_PARSE_AWK). Same in AFL++ 5.02c and 4.21a. The per-input
+    map files are of no use and are deleted while the scan runs, so the tmpfs
+    never holds more than ~0.5 s worth of them. Proof that the scan ran over
+    the whole set is the number of finished runs ("-- Program output ends --"
+    lines) plus afl-showmap's closing "Processed N input files." count, both
+    equal to the number of non-empty inputs (_SCAN_PARSE_AWK) -- the old
     libFuzzer-style crash filter exited 0 without executing anything and nobody
     could tell. Same per-input timeout and sanitizer env as the replay gate.
     """
@@ -587,14 +643,17 @@ def _crash_scan_command(ctx: BrokerContext, out_dir: str, corpus_dir: str) -> li
         "-v", f"{Path(corpus_dir).absolute()}:/corpus:ro",
         "--entrypoint", "/bin/bash", ctx.image, "-lc",
         "export AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 "
-        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_CMIN_CRASHES_ONLY=1 "
+        "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_PRINT_FILENAMES=1 "
         f"{_sanitizer_assignments(ctx)}"
         f"{_map_size_prefix(ctx)}"
-        f"/out/afl-showmap -q -Z -i /corpus -o /maps -t 5000+ -m none -- "
-        f"/out/{ctx.fuzz_target} >/dev/null 2>/tmp/showmap.err; rc=$?; "
-        "tail -c 2000 /tmp/showmap.err; "
-        "find /maps -type f -size +0c -printf 'CRASHER %f\\n'; "
-        "echo \"SCANNED $(find /maps -type f | wc -l)\"; echo \"SCAN_RC=$rc\"",
+        f"/out/afl-showmap -i /corpus -o /maps -t 5000+ -m none -- "
+        f"/out/{ctx.fuzz_target} >/tmp/showmap.out 2>/tmp/showmap.err & p=$!; "
+        "while kill -0 $p 2>/dev/null; do find /maps -type f -delete 2>/dev/null; "
+        "sleep 0.5; done; wait $p; rc=$?; "
+        # The echo ends the stderr tail's last line, so it never runs into the
+        # first CRASHER/TIMEOUT line.
+        "tail -c 2000 /tmp/showmap.err; echo; "
+        f"{_SCAN_PARSE_AWK}; echo \"SCAN_RC=$rc\"",
     ]
 
 
@@ -639,11 +698,15 @@ def _crash_report_command(ctx: BrokerContext, out_dir: str, corpus_dir: str,
 
 
 def scan_for_crashers(ctx: BrokerContext, out_dir: str, corpus_dir: str) -> dict:
-    """Run ``corpus_dir`` through the binary in ``out_dir``; name what crashes.
+    """Run ``corpus_dir`` through the binary in ``out_dir``; name what crashes
+    and what times out (every other scanned input ran fine).
 
-    Returns ``ok`` (the scan provably covered every input), ``crashers`` (sorted
-    input names), ``scanned``, ``expected``, ``seconds`` and the raw ``log``.
-    afl-showmap skips zero-byte files, so they are not expected.
+    Returns ``ok`` (the scan provably covered every input: exit 0, every run
+    finished, afl-showmap's own closing count matches), ``crashers`` and
+    ``timeouts`` (sorted input names), ``scanned`` (finished runs),
+    ``processed`` (the closing count, -1 if never printed), ``expected``,
+    ``seconds`` and the raw ``log``. afl-showmap skips zero-byte files, so they
+    are not expected.
     """
     expected = sum(1 for p in Path(corpus_dir).iterdir()
                    if p.is_file() and p.stat().st_size > 0)
@@ -651,18 +714,24 @@ def scan_for_crashers(ctx: BrokerContext, out_dir: str, corpus_dir: str) -> dict
     rc, blob = _run(_crash_scan_command(ctx, out_dir, corpus_dir),
                      REPLAY_TIMEOUT_SECS, ctx)
     seconds = time.monotonic() - t0
-    crashers, scanned = [], -1
+    crashers, timeouts, counts = [], [], {"SCANNED": -1, "PROCESSED": -1}
     for line in blob.splitlines():
         if line.startswith("CRASHER "):
             crashers.append(line[len("CRASHER "):].strip())
-        elif line.startswith("SCANNED "):
+        elif line.startswith("TIMEOUT "):
+            timeouts.append(line[len("TIMEOUT "):].strip())
+        elif line.split(" ", 1)[0] in counts:
             try:
-                scanned = int(line.split()[1])
+                counts[line.split()[0]] = int(line.split()[1])
             except (IndexError, ValueError):
                 pass
-    return {"ok": rc == 0 and scanned == expected, "crashers": sorted(crashers),
-            "scanned": scanned, "expected": expected, "seconds": seconds,
-            "log": blob}
+    scanned = counts["SCANNED"]
+    # Complete only with proof: every run finished, and afl-showmap reached its
+    # own closing count for all of them.
+    ok = rc == 0 and scanned == expected and counts["PROCESSED"] == expected
+    return {"ok": ok, "crashers": sorted(crashers),
+            "timeouts": sorted(timeouts), "scanned": scanned, "expected": expected,
+            "processed": counts["PROCESSED"], "seconds": seconds, "log": blob}
 
 
 def crash_report(ctx: BrokerContext, out_dir: str, corpus_dir: str,
@@ -679,29 +748,289 @@ def crash_report(ctx: BrokerContext, out_dir: str, corpus_dir: str,
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.,:+=-]+$")
 
 
+def differential_crash_scan(candidate_dir: str, old_dir: str, corpus_dir: str, *,
+                            ctx: BrokerContext | None = None, scan_fn=None,
+                            op: str = "crash_diff", two_way: bool = False,
+                            saved_old: list | None = None,
+                            saved_timeouts: list | None = None) -> dict:
+    """Compare which inputs crash the candidate with which crash the old
+    binary, both scanned over the same input dir in the same order.
+
+    A crash can depend on what ran before it in one scan. afl-showmap hands
+    every input to the target through ONE shared-memory buffer it owns, copying
+    in only the input's own bytes, so bytes of an earlier, longer input sit past
+    the end of the current one; on libredwg an un-intercepted strtod eats those
+    leftover digits and decides whether the overread ASan catches is reached at
+    all. An input that crashes the old binary in one batch can then pass it in
+    another, and a check that scans only the candidate blames it for crashes the
+    old binary has too (libredwg: 12 of 55 rounds falsely rejected).
+
+    What the two scans share: the same inputs, in the same order (one mounted
+    ``corpus_dir``, afl-showmap's scandir+alphasort), under the same command,
+    timeout and sanitizer settings. The input buffer, leftover bytes included,
+    is then byte-identical at every input in both scans -- restarts included,
+    since the buffer lives in afl-showmap and a child that crashes, hangs and
+    is restarted in one binary but not the other attaches the same one --
+    PROVIDED that:
+      * the target only reads its input (the libFuzzer contract; not enforced:
+        the runtime attaches the buffer read-write on default Linux builds,
+        so a harness that writes into its input can make leftovers diverge);
+      * the target takes its input through the AFL++ shared-memory driver
+        (every current target links $LIB_FUZZING_ENGINE); a harness without
+        it gets file delivery instead, and none of this applies.
+    Not guaranteed at all: the target process's own state (globals, heap and
+    allocator/ASan state, caches) resets on a one-sided restart, so from there
+    on the two persistent children can differ; a crash that depends on that
+    state can still differ between the scans.
+
+    At most two whole-set passes and never a rescan per crash or a retry; a
+    crash that does not reproduce is visible by name in the audit log instead.
+
+    Every scanned input is in one of three states per binary: crash, timeout
+    (AFL's own; a memory-limit kill is a crash) or ran fine. Timeouts are their
+    own result, not part of the comparison: an input that times out on either
+    binary decides nothing -- EXCEPT an old crash the candidate times out on,
+    which is a removed crash (timing never runs old crashers, so the speed gate
+    cannot catch it). Old timeout + candidate crash: not a new crash.
+
+    One-way (default; smoke, standalone phase 2): the candidate once, then the
+    old binary once, only when the candidate crashed. ``new_only`` = candidate
+    crashers the old binary neither crashes nor times out on; crashes only the
+    old binary has are fine. Empty ``old_dir`` -> every candidate crasher counts
+    as new.
+
+    Two-way (``two_way``; online keep time and host gate, over an unfiltered
+    ``*_all`` dir): ``saved_old`` / ``saved_timeouts`` are the old binary's
+    crash and timeout lists over this same dir, saved when the host filter
+    scanned it. The candidate once -> C (crashers). Nothing new against the
+    saved lists (C within saved crashes + saved timeouts) and nothing removed
+    (every saved crash still a crash in C) -> accept, no old scan. Otherwise
+    the old binary once -> O', and the decision rests on O': ``new_only`` = C
+    minus O''s crashes and timeouts, ``removed`` = O''s crashes not in C (a
+    crash the candidate no longer shows: it hides a bug). O' unlike the saved
+    lists is logged as ``drift``; the caller keeps O' from then on.
+    ``saved_old`` None -> always rescan. Empty ``old_dir`` -> decided on the
+    saved lists alone (nothing to rescan).
+
+    Incomplete scans fail closed. A candidate scan that stopped early is never
+    accepted (an input it did not reach may crash). An old rescan that stopped
+    early confirms removals (inputs it crashed on that the candidate, fully
+    scanned, does not), resolves a difference from the saved lists only by
+    showing that input's crash or timeout, and leaves the rest ``unresolved``.
+
+    ``scan_fn(out_dir, corpus_dir)`` runs one whole-set scan and returns
+    scan_for_crashers's result shape; default scan_for_crashers on ``ctx``.
+    Given ``ctx``, every call is logged to its audit log under ``op``: new and
+    removed crashers, and every input that timed out on either binary with
+    both states, by name.
+
+    Returns ``candidate``, ``old`` (scan results; ``old`` None when not
+    scanned), ``saved`` / ``saved_timeouts`` (two-way), ``new_only``,
+    ``removed``, ``unresolved`` (sorted names), ``timeouts`` (one
+    {"input", "candidate", "old"} per input that timed out on either binary;
+    states crash / timeout / ok / unknown), ``drift``, and:
+
+      * ``crashed``: a confirmed new (or, two-way, removed) crasher -- the
+        caller rejects on this.
+      * ``ok``: the candidate scan covered every input and nothing is left
+        unresolved. Not ``crashed`` and not ``ok`` -> the caller refuses as
+        incomplete.
+    """
+    if scan_fn is None:
+        scan_fn = lambda out_dir, cdir: scan_for_crashers(ctx, out_dir, cdir)  # noqa: E731
+    cand = scan_fn(candidate_dir, corpus_dir)
+    C, CT = set(cand["crashers"]), set(cand.get("timeouts") or [])
+    old, new, removed, unresolved, drift = None, set(), set(), set(), False
+    S = set(saved_old) if saved_old is not None else None
+    ST = set(saved_timeouts or [])
+    OC, OT = set(), set()                  # the old states the decision used
+    if not two_way:
+        new = set(C)
+        if C and old_dir:
+            old = scan_fn(old_dir, corpus_dir)
+            OC, OT = set(old["crashers"]), set(old.get("timeouts") or [])
+            new = C - OC - OT
+            if not old["ok"]:
+                unresolved, new = new, set()
+    elif not cand["ok"]:
+        unresolved = ((C - S - ST) | (S - C)) if S is not None else set(C)
+    elif S is not None and not (C - S - ST) and not (S - C):
+        OC, OT = S, ST                     # nothing new, nothing removed
+    elif not old_dir:
+        OC, OT = (S or set()), ST
+        new, removed = C - OC - OT, OC - C
+    else:
+        old = scan_fn(old_dir, corpus_dir)
+        OC, OT = set(old["crashers"]), set(old.get("timeouts") or [])
+        if old["ok"]:
+            new, removed = C - OC - OT, OC - C
+            drift = S is not None and (OC != S or OT != ST)
+        else:
+            base = S or set()
+            removed = OC - C
+            unresolved = ((C - base - ST) | (base - C)) - OC - OT
+    old_known = old is not None or (two_way and S is not None)
+
+    def state(name, crashes, timeouts, known=True):
+        if name in crashes:
+            return "crash"
+        if name in timeouts:
+            return "timeout"
+        return "ok" if known else "unknown"
+    timeouts = [{"input": n, "candidate": state(n, C, CT, cand["ok"]),
+                 "old": state(n, OC, OT, old_known)}
+                for n in sorted(CT | OT)]
+    result = {"candidate": cand, "old": old, "two_way": two_way,
+              "saved": sorted(S) if S is not None else None,
+              "saved_timeouts": sorted(ST) if two_way else None,
+              "new_only": sorted(new), "removed": sorted(removed),
+              "unresolved": sorted(unresolved), "timeouts": timeouts, "drift": drift,
+              "ok": bool(cand["ok"]) and not unresolved,
+              "crashed": bool(new or removed)}
+    if ctx is not None:
+        def _line(who, s):
+            return (f"{who} crashers ({len(s['crashers'])}; scanned {s.get('scanned')} "
+                    f"of {s.get('expected')}, ok={s['ok']}): {' '.join(s['crashers'])}"
+                    f"\n{who} timeouts ({len(s.get('timeouts') or [])}): "
+                    f"{' '.join(s.get('timeouts') or [])}")
+        if old is not None:
+            old_line = _line("old", old)
+        elif two_way and cand["ok"] and S is not None and not new and not removed \
+                and old_dir:
+            old_line = "old: not rescanned (candidate agrees with the saved lists)"
+        elif two_way and not cand["ok"]:
+            old_line = "old: not rescanned (candidate scan incomplete)"
+        elif not old_dir and (C or two_way):
+            old_line = ("old: no binary to rescan, decided on the saved lists" if two_way
+                        else "old: none to compare against")
+        else:
+            old_line = "old: not scanned (candidate clean)"
+        lines = [f"candidate={candidate_dir} old={old_dir or '-'} corpus={corpus_dir} "
+                 f"mode={'two-way' if two_way else 'one-way'}",
+                 _line("candidate", cand)]
+        if two_way:
+            lines.append("saved old crashers: " + ("none saved" if S is None else
+                         f"({len(S)}) " + " ".join(sorted(S))))
+            lines.append(f"saved old timeouts: ({len(ST)}) " + " ".join(sorted(ST)))
+        lines += [old_line,
+                  f"candidate-only crashers ({len(result['new_only'])}): "
+                  + " ".join(result["new_only"])]
+        if two_way:
+            lines.append(f"removed crashers ({len(result['removed'])}): "
+                         + " ".join(result["removed"]))
+        if unresolved:
+            lines.append(f"unresolved ({len(unresolved)}): " + " ".join(sorted(unresolved)))
+        if timeouts:
+            lines.append(f"timeouts ({len(timeouts)}; input candidate/old): " + " ".join(
+                f"{t['input']}:{t['candidate']}/{t['old']}" for t in timeouts))
+        if drift:
+            lines.append(f"drift: the old rescan differs from the saved lists "
+                         f"(crashes now {' '.join(sorted(OC - S)) or '-'}; no longer "
+                         f"{' '.join(sorted(S - OC)) or '-'}; timeouts now "
+                         f"{' '.join(sorted(OT - ST)) or '-'}; no longer "
+                         f"{' '.join(sorted(ST - OT)) or '-'})")
+        _audit(ctx, op, "\n".join(lines))
+    return result
+
+
+def load_crash_list(path: str, key: str) -> tuple[list, list] | None:
+    """The saved (crashers, timeouts) lists ``key`` (tuning_all / gate_all)
+    from the round's crash-lists file (phase3_online.CRASH_LISTS_FILE), or None
+    when it is missing, unreadable or from a scan that did not complete. The
+    file is deleted when the round's corpus is re-prepared and written only
+    after both filter scans completed, so it always belongs to the current
+    *_all dirs."""
+    if not path:
+        return None
+    try:
+        entry = json.loads(Path(path).read_text()).get(key) or {}
+    except (OSError, ValueError, AttributeError):
+        logger.warning("could not read the saved crash list %s from %s", key, path)
+        return None
+    if not entry.get("ok") or not isinstance(entry.get("crashers"), list):
+        return None
+    return (sorted(str(n) for n in entry["crashers"]),
+            sorted(str(n) for n in entry.get("timeouts") or []))
+
+
+def _crash_baseline_dir(ctx: BrokerContext) -> str:
+    """The binary a candidate's crashes are compared against, first that exists:
+
+      1. the kept best, but only when the seed (online: the round's previous
+         best) or a mark_best filled it (``best_trusted``). A first build
+         _capture_best took after a failed or absent seed is not one: it may
+         carry the agent's edits, and a build compared with a copy of itself
+         reads every crash it added as shared;
+      2. the round's starting binary (``best_seed_dir``);
+      3. the untouched baseline build (``baseline_out_dir``) -- standalone
+         phase 2 sets no seed, and its fixed corpus is not reliably
+         crash-filtered for AFL targets (build_corpus.py's filter passes
+         libFuzzer flags the AFL driver ignores), so without it every baseline
+         crasher would count as new and every mark_best would be refused.
+
+    None -> "": every candidate crasher counts as new (fail closed)."""
+    if ctx.best_trusted and ctx.best_dir:
+        return ctx.best_dir
+    for d in (ctx.best_seed_dir, ctx.baseline_out_dir):
+        if d and os.path.isdir(d):
+            return d
+    return ""
+
+
+def _names_within(names: list[str], limit: int) -> str:
+    """``names`` comma-joined, all of them unless that passes ``limit``
+    characters (then cut, with the rest counted) -- the cap every log reaching
+    the agent has (LOG_TAIL_CHARS)."""
+    text = ", ".join(names)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(", ", 1)[0]
+    return f"{cut} ... [{len(names) - (cut.count(', ') + 1)} more not listed]"
+
+
 def _smoke_on_sample(ctx: BrokerContext) -> tuple[bool, str]:
     """Run the candidate on the round's smoke sample; fail with the sanitizer
-    report of the first crashers. The sample was filtered against the
-    round-start binary, so any crash here comes from this round's edits."""
+    report of the first crashers the kept best does not share. Both binaries
+    run the sample in the same order (differential_crash_scan), so a crash
+    reported here comes from an edit since the kept best."""
     with core_lock(ctx.cpu):
-        scan = scan_for_crashers(ctx, ctx.out_dir, ctx.smoke_corpus_dir)
-        report = (crash_report(ctx, ctx.out_dir, ctx.smoke_corpus_dir, scan["crashers"])
-                  if scan["crashers"] else "")
+        diff = differential_crash_scan(ctx.out_dir, _crash_baseline_dir(ctx),
+                                       ctx.smoke_corpus_dir, ctx=ctx, op="smoke_crash_diff")
+        scan, new, crashed = diff["candidate"], diff["new_only"], diff["crashed"]
+        report = (crash_report(ctx, ctx.out_dir, ctx.smoke_corpus_dir, new)
+                  if crashed else "")
     _audit(ctx, "smoke", scan["log"] + ("\n" + report if report else ""))
-    if scan["crashers"]:
-        n = len(scan["crashers"])
+    if crashed:
+        n = len(new)
+        why = ("None of them crash the kept best on the same inputs in the same "
+               "order, so an edit since the kept best caused it."
+               if diff["old"] is not None else
+               "There was no baseline binary to compare against, so every one of "
+               "them counts as new.")
         head = (f"SMOKE FAILED: {n} of {scan['expected']} fuzzer inputs crash this "
-                f"build. None of them crash the round-start binary, so this round's "
-                f"edits caused it. Crashing inputs: {', '.join(scan['crashers'][:20])}"
+                f"build. {why} Crashing "
+                f"inputs: {_names_for_agent(ctx, new[:20], LOG_TAIL_CHARS // 4)}"
                 f"{' ...' if n > 20 else ''}\n"
                 f"Sanitizer reports for the first {min(n, MAX_CRASH_REPORTS)}:\n")
         return False, head + report
-    if not scan["ok"]:
-        return False, (f"SMOKE FAILED: the target did not run the whole sample "
-                       f"({scan['scanned']} of {scan['expected']} inputs; exit "
-                       f"status in the log below).\n" + scan["log"])
-    return True, (f"smoke ok: {scan['expected']} fuzzer inputs ran on this build, "
-                  f"none crashed ({scan['seconds']:.1f}s)")
+    if not diff["ok"]:
+        old = diff["old"]
+        if not scan["ok"]:
+            return False, (f"SMOKE FAILED: the target did not run the whole sample "
+                           f"({scan['scanned']} of {scan['expected']} inputs; exit "
+                           f"status in the log below).\n" + scan["log"])
+        unres = diff["unresolved"]
+        return False, (f"SMOKE FAILED: {len(unres)} of the {len(scan['crashers'])} "
+                       f"inputs that crash this build did not crash the kept best "
+                       f"in its comparison run, which stopped early "
+                       f"({old['scanned']} of {old['expected']} inputs), so they "
+                       f"could not be checked against it: {', '.join(unres[:20])}"
+                       f"{' ...' if len(unres) > 20 else ''}")
+    shared = len(scan["crashers"])
+    note = (f"; {shared} crashed, but the kept best crashes on the same inputs in "
+            f"the same order, so not from your edits" if shared else ", none crashed")
+    return True, (f"smoke ok: {scan['expected']} fuzzer inputs ran on this build"
+                  f"{note} ({scan['seconds']:.1f}s)")
 
 
 def _run_smoke(ctx: BrokerContext) -> tuple[bool, str]:
@@ -823,13 +1152,164 @@ def _run_replay(ctx: BrokerContext, repeats: int) -> dict | None:
     return out
 
 
+_IN_FIXED = " (files of these names are in FUZZ_SOURCE_FOLDS_FIXED_CORPUS_DIR)"
+
+
+def _agent_paths(ctx: BrokerContext, names: list[str]) -> list[str] | None:
+    """``names`` as the agent sees them: online, every scanned input is a file
+    of the round's unfiltered tuning set, mounted read-only in its container at
+    launch.TUNING_ALL_MOUNT -- the in-container paths. None when that set is
+    not there (standalone) or a name is not in it."""
+    if not ctx.crash_corpus_dir:
+        return None
+    root = Path(ctx.crash_corpus_dir)
+    if not all((root / n).is_file() for n in names):
+        return None
+    return [f"{launch.TUNING_ALL_MOUNT}/{n}" for n in names]
+
+
+def _names_for_agent(ctx: BrokerContext, names: list[str], limit: int) -> str:
+    """``names`` listed for the agent within ``limit`` characters: in-container
+    paths under the mounted tuning set when they all are there, else the bare
+    names, noted as fixed-corpus files when they all are (standalone)."""
+    paths = _agent_paths(ctx, names)
+    if paths is not None:
+        return _names_within(paths, limit)
+    in_fixed = bool(ctx.corpus_dir) and all((Path(ctx.corpus_dir) / n).is_file()
+                                            for n in names)
+    return _names_within(names, limit) + (_IN_FIXED if in_fixed else "")
+
+
+def _cap(report: str, limit: int) -> str:
+    return report if len(report) <= limit else (
+        report[:limit] + "\n[... rest of the reports cut ...]")
+
+
+def _mark_best_crash_check(ctx: BrokerContext) -> tuple[bool, str, dict]:
+    """Crash-check the current /out against the kept best, same inputs, same
+    order. -> (crashed, refusal, diff): refusal "" when it may be kept; crashed
+    True when it is refused for a confirmed crash difference.
+
+    Online (``ctx.crash_corpus_dir``): two-way over the round's UNFILTERED
+    tuning set against the kept best's saved crash list -- refused for inputs
+    that crash this build but not the kept best, AND for inputs the kept best
+    crashes on that this build no longer crashes on (a removed crash hides a
+    bug). Standalone: one-way (new crashes only) over the replay corpus.
+
+    Smoke covers only a small sample and replay_time goes on past crashes, so
+    without this a change that crashes other tuning inputs was kept, stacked on,
+    and only the host gate caught it -- losing the whole round with it.
+    """
+    two_way = bool(ctx.crash_corpus_dir)
+    corpus = ctx.crash_corpus_dir or ctx.corpus_dir
+    old_dir = _crash_baseline_dir(ctx)
+    with core_lock(ctx.cpu):
+        diff = differential_crash_scan(
+            ctx.out_dir, old_dir, corpus, ctx=ctx, op="mark_best_crash_diff",
+            two_way=two_way, saved_old=ctx.saved_crashers if two_way else None,
+            saved_timeouts=ctx.saved_timeouts if two_way else None)
+        scan, new, removed = diff["candidate"], diff["new_only"], diff["removed"]
+        crashed = diff["crashed"]
+        new_report = crash_report(ctx, ctx.out_dir, corpus, new) if crashed and new else ""
+        # The KEPT BEST's report for a removed crash: the bug this build hides.
+        gone_report = (crash_report(ctx, old_dir, corpus, removed)
+                       if crashed and removed and old_dir else "")
+    if two_way and diff["old"] is not None and diff["old"]["ok"]:
+        # The kept best's fresh lists over this dir; differ from the saved ones
+        # only on drift (logged by the helper).
+        ctx.saved_crashers = sorted(diff["old"]["crashers"])
+        ctx.saved_timeouts = sorted(diff["old"].get("timeouts") or [])
+    for tag, rep in (("mark_best_crash_report", new_report),
+                     ("mark_best_removed_crash_report", gone_report)):
+        if rep:
+            _audit(ctx, tag, rep)
+    if crashed and not two_way:
+        n = len(new)
+        what = ("this build but not the kept best (both scanned over the same "
+                "inputs in the same order)" if diff["old"] is not None else
+                "this build, and there was no baseline binary to compare against, "
+                "so every one of them counts as new")
+        head = (f"mark_best refused: {n} of {scan['expected']} tuning inputs crash "
+                f"{what}. The kept best is unchanged and earlier "
+                f"kept changes stay. Revert or fix the change you made since the "
+                f"kept best, then build, smoke, replay_time and mark_best again.\n"
+                f"Crashing inputs (in FUZZ_SOURCE_FOLDS_FIXED_CORPUS_DIR): ")
+        tail = f"\nSanitizer reports for the first {min(n, MAX_CRASH_REPORTS)}:\n"
+        # Within the LOG_TAIL_CHARS every agent-bound log keeps: the reports get
+        # at most half, the names the rest (all of them, short of a build that
+        # crashes on thousands of inputs).
+        report = _cap(new_report, LOG_TAIL_CHARS // 2)
+        names = _names_within(new, LOG_TAIL_CHARS - len(head) - len(tail) - len(report))
+        return True, head + names + tail + report, diff
+    if crashed:
+        against = ("the kept best (both scanned over the round's unfiltered tuning "
+                   "set: same inputs, same order)" if old_dir else
+                   "the kept best's saved crash list (no baseline binary to rescan)")
+        head = (f"mark_best refused: this build changes which of the "
+                f"{scan['expected']} tuning inputs crash, compared with {against}. "
+                f"The kept best is unchanged and earlier kept changes stay. Revert "
+                f"or fix the change you made since the kept best, then build, smoke, "
+                f"replay_time and mark_best again. Each report starts with a hexdump "
+                f"of the input.\n")
+        new_head = (f"- {len(new)} inputs crash this build but not the kept best: "
+                    if new else "")
+        gone_head = (f"- {len(removed)} inputs crash the kept best but no longer crash "
+                     f"this build. A removed crash hides a bug, which is never "
+                     f"acceptable: " if removed else "")
+        new_tail = (f"\nSanitizer reports of this build for the first "
+                    f"{min(len(new), MAX_CRASH_REPORTS)} new crashers:\n" if new else "")
+        gone_tail = (f"\nSanitizer reports of the kept best for the first "
+                     f"{min(len(removed), MAX_CRASH_REPORTS)} removed crashers (the "
+                     f"bug this build no longer shows):\n" if removed else "")
+        new_report = _cap(new_report, LOG_TAIL_CHARS // 4)
+        gone_report = _cap(gone_report, LOG_TAIL_CHARS // 4)
+        fixed = (len(head) + len(new_head) + len(gone_head) + len(new_tail)
+                 + len(gone_tail) + len(new_report) + len(gone_report) + 2)
+        room = max(1000, (LOG_TAIL_CHARS - fixed) // (int(bool(new)) + int(bool(removed))))
+        out = head
+        if new:
+            out += new_head + _names_for_agent(ctx, new, room) + "\n"
+        if removed:
+            out += gone_head + _names_for_agent(ctx, removed, room)
+            # An old crash this build only times out on is still a removed crash.
+            slow = sorted(set(removed) & set(scan.get("timeouts") or []))
+            if slow:
+                out += (" (this build times out on "
+                        + _names_for_agent(ctx, slow, LOG_TAIL_CHARS // 8) + ")")
+            out += "\n"
+        return True, out + new_tail + new_report + gone_tail + gone_report, diff
+    if not diff["ok"]:
+        old, unres = diff["old"], diff["unresolved"]
+        if not scan["ok"]:
+            return False, (f"mark_best refused: the crash check did not run the whole "
+                           f"tuning set on this build ({scan['scanned']} of "
+                           f"{scan['expected']} inputs). Exit status:\n"
+                           + scan["log"][-2000:]), diff
+        if two_way:
+            return False, (f"mark_best refused: {len(unres)} differences from the kept "
+                           f"best's crash list could not be checked, because the kept "
+                           f"best's comparison run stopped early ({old['scanned']} of "
+                           f"{old['expected']} inputs): "
+                           + _names_within(unres, LOG_TAIL_CHARS // 2)), diff
+        return False, (f"mark_best refused: {len(unres)} of the {len(scan['crashers'])} "
+                       f"tuning inputs that crash this build did not crash the kept "
+                       f"best in its comparison run, which stopped early "
+                       f"({old['scanned']} of {old['expected']} inputs), so they "
+                       f"could not be checked against it: "
+                       + _names_within(unres, LOG_TAIL_CHARS // 2)), diff
+    return False, "", diff
+
+
 def _run_mark_best(ctx: BrokerContext) -> tuple[bool, str]:
     """Keep the current /out as the new best to beat.
 
     Refused unless the current build has, in order and with no build since, passed
     build, then smoke, then replay_time -- so a dead-on-arrival or never-measured
-    binary can never become the bar every later fold is judged against. The agent
-    still sends no paths; the op set stays a closed enum.
+    binary can never become the bar every later fold is judged against -- and
+    then a crash check against the kept best finds no difference it must refuse
+    (_mark_best_crash_check: online, no new and no removed crash over the round's
+    unfiltered tuning set). The agent still sends no paths; the op set stays a
+    closed enum.
     """
     if not (ctx.built_ok and ctx.smoked_ok and ctx.replayed_ok):
         return False, (
@@ -837,11 +1317,28 @@ def _run_mark_best(ctx: BrokerContext) -> tuple[bool, str]:
             "then replay_time, in that order and with no build since "
             f"(built={ctx.built_ok}, smoked={ctx.smoked_ok}, "
             f"replayed={ctx.replayed_ok}).")
+    crashed, refusal, diff = _mark_best_crash_check(ctx)
+    if crashed:
+        # Like a failed smoke (handle_request): this build is not keepable, so
+        # its smoke and replay no longer count toward mark_best. Asking again
+        # right away is refused by the sequence check rather than re-scanned
+        # into the same answer; a fix means a new build anyway.
+        ctx.smoked_ok = ctx.replayed_ok = False
+    if refusal:
+        return False, refusal
     try:
         _copy_tree(ctx.out_dir, ctx.best_dir)
     except OSError as e:
+        # _copy_tree removed the old best first: best_dir no longer holds what
+        # the seed or the last mark_best put there.
+        ctx.best_trusted = False
         return False, f"mark_best could not copy the current build: {e}"
-    ctx.best_ready = True
+    ctx.best_ready = ctx.best_trusted = True
+    if diff.get("two_way"):
+        # The new kept best's lists over the tuning set: the candidate's, which
+        # the check just showed agree with the old kept best's.
+        ctx.saved_crashers = sorted(diff["candidate"]["crashers"])
+        ctx.saved_timeouts = sorted(diff["candidate"].get("timeouts") or [])
     _audit(ctx, "mark_best", f"kept {ctx.out_dir} as the new best ({ctx.best_dir})")
     return True, "kept the current build as the new best to beat"
 
@@ -875,10 +1372,11 @@ def handle_request(req, ctx: BrokerContext) -> dict:
     Every op here is real CPU work the optimizer causes, so each is timed into
     the CPU ledger. This is the ONLY place agent-requested compute can happen --
     the request surface is a closed enum -- which is what makes "everything
-    except the model wait" measurable at a single point. The three docker ops
-    (build, smoke, replay_time) are pinned to ctx.cpu, so their core-seconds equal
-    their wall-seconds; mark_best is a local copy of the just-measured build, timed
-    the same way for completeness.
+    except the model wait" measurable at a single point. The docker work (build,
+    smoke, replay_time, and mark_best's crash scans of the candidate and the kept
+    best) is pinned to ctx.cpu, one container at a time, so its core-seconds
+    equal its wall-seconds; mark_best's local copy of the build is timed in the
+    same row.
     """
     if not isinstance(req, dict):
         return {"ok": False, "error": "malformed request"}

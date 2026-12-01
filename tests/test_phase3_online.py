@@ -632,12 +632,15 @@ def _mutations(tmp_path, n):
     return d
 
 
-def _fake_find(crashers, rate, seen=None):
-    """find_crashers stand-in: ``rate`` inputs/s; reports only crashers it ran."""
+def _fake_find(crashers, rate, seen=None, dirs=None):
+    """find_crashers stand-in: ``rate`` inputs/s; reports only crashers it ran.
+    ``seen`` collects each scan's input names, ``dirs`` each scanned dir."""
     def find(*, out_dir, corpus_dir, fuzz_target, cpu, image):
         names = {p.name for p in Path(corpus_dir).iterdir()}
         if seen is not None:
             seen.append(names)
+        if dirs is not None:
+            dirs.append(Path(corpus_dir).name)
         return {"ok": True, "crashers": sorted(set(crashers) & names),
                 "scanned": len(names), "expected": len(names),
                 "seconds": len(names) / rate, "log": ""}
@@ -648,46 +651,150 @@ def _names(d):
     return {p.name for p in Path(d).iterdir()}
 
 
-def _round(tmp_path, n, crashers=(), rate=10.0, seen=None, out="corpus", **kw):
+def _round(tmp_path, n, crashers=(), rate=10.0, seen=None, out="corpus", dirs=None,
+           find=None, **kw):
     muts = tmp_path / "muts"
     if not muts.exists():
         muts = _mutations(tmp_path, n)
     return phase3_online.prepare_round_corpus(
         mutations_dir=muts, out_root=tmp_path / out, previous_best_bin="/b",
         fuzz_target="t", image="i", cpu=1, seed=7,
-        find_crashers_fn=_fake_find(crashers, rate, seen), **kw)
+        find_crashers_fn=find or _fake_find(crashers, rate, seen, dirs), **kw)
 
 
 def test_round_corpus_drops_inputs_that_crash_the_previous_best(tmp_path, monkeypatch):
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 0)
     r = _round(tmp_path, 100, {"mut_00000003", "mut_00000050"})
-    checked = _names(r["checked"])
-    assert len(checked) == 98 and "mut_00000003" not in checked
+    kept = _names(r["tuning"]) | _names(r["gate"])
+    assert len(kept) == 98 and "mut_00000003" not in kept
     assert r["crashers_removed"] == 2
     assert not _names(r["tuning"]) & _names(r["gate"])
-    assert _names(r["tuning"]) | _names(r["gate"]) == checked
+    # The unfiltered sets keep their crashers; each saved list names its own.
+    every = _names(r["tuning_all"]) | _names(r["gate_all"])
+    assert len(every) == 100 and kept | {"mut_00000003", "mut_00000050"} == every
+    assert set(r["tuning_all_crashers"]) | set(r["gate_all_crashers"]) == \
+        {"mut_00000003", "mut_00000050"}
+    assert set(r["tuning_all_crashers"]) <= _names(r["tuning_all"])
+    assert set(r["gate_all_crashers"]) <= _names(r["gate_all"])
+    lists = json.loads(Path(r["crash_lists"]).read_text())
+    assert lists["binary"] == "/b"
+    assert lists["tuning_all"] == {"dir": r["tuning_all"], "ok": True,
+                                   "crashers": r["tuning_all_crashers"], "timeouts": [],
+                                   "scanned": 75, "expected": 75}
+    assert lists["gate_all"]["crashers"] == r["gate_all_crashers"]
+    manifest = json.loads(Path(r["split_manifest"]).read_text())
+    assert manifest["gate_all_crashers"] == r["gate_all_crashers"]
 
 
 def test_round_corpus_caps_the_tuning_set_by_measured_speed(tmp_path, monkeypatch):
-    # The smoke filter pass measures 10 inputs/s; a 3s budget fits 30.
+    # The rate probe measures 10 inputs/s; a 3s budget fits 30.
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 3)
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
     r = _round(tmp_path, 100)
-    assert len(_names(r["tuning"])) == 30 and r["rate_source"] == "smoke-filter"
+    assert len(_names(r["tuning"])) == 30 and r["rate_source"] == "probe"
 
 
-def test_round_corpus_filters_only_the_inputs_it_uses(tmp_path, monkeypatch):
-    # 30 tuning + 30 gate + 5 smoke of 100: the other inputs are never run, and
-    # no input is run twice (the smoke pass covers its share of the rest).
+def test_round_corpus_filters_tuning_and_gate_each_whole_and_never_mixed(tmp_path, monkeypatch):
+    """A crash can depend on its neighbours in a scan, so the previous best is
+    scanned over tuning_all/ and gate_all/ themselves -- the dirs later checks
+    scan -- and never over a batch mixing the two."""
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 3)
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
-    monkeypatch.setattr(phase3_online.config, "ONLINE_SMOKE_FRACTION", 0.05)
-    seen = []
-    r = _round(tmp_path, 100, seen=seen)
-    ran = set().union(*seen)
-    used = _names(r["tuning"]) | _names(r["gate"]) | _names(r["smoke"])
-    assert ran == used == _names(r["checked"]) and len(ran) < 100
-    assert sum(len(x) for x in seen) == len(ran)
+    seen, dirs = [], []
+    r = _round(tmp_path, 100, seen=seen, dirs=dirs)
+    manifest = json.loads(Path(r["split_manifest"]).read_text())
+    tuning_part, gate_part = set(manifest["tuning_partition"]), set(manifest["gate_partition"])
+    assert dirs == ["rate_probe", "tuning_all", "gate_all"]
+    for names in seen:
+        assert names <= tuning_part or names <= gate_part      # never mixed
+    assert seen[1] == _names(r["tuning_all"]) and seen[2] == _names(r["gate_all"])
+    # The probe is for the rate only: smoke-sized, then gone.
+    assert len(seen[0]) == round(0.05 * 75) and not (tmp_path / "corpus/rate_probe").exists()
+    # The unfiltered sets stay for later checks.
+    assert Path(r["tuning_all"]).is_dir() and Path(r["gate_all"]).is_dir()
+
+
+def test_round_corpus_with_a_known_gate_rate_runs_no_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 4)
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
+    dirs = []
+    r = _round(tmp_path, 100, replay_rate=5.0, dirs=dirs)
+    assert dirs == ["tuning_all", "gate_all"]
+    assert r["probe_seconds"] == 0 and r["filter_units_per_s"] is None
+
+
+def test_round_corpus_saves_timeouts_and_gives_the_agent_only_the_tuning_crashers(tmp_path, monkeypatch):
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 0)
+    probe = _round(tmp_path, 40, out="probe")
+    m = json.loads(Path(probe["split_manifest"]).read_text())
+    t_crash, g_crash = m["tuning_inputs"][0], m["gate_inputs"][0]
+    t_slow, g_slow = m["tuning_inputs"][1], m["gate_inputs"][1]
+
+    def find(*, out_dir, corpus_dir, fuzz_target, cpu, image):
+        names = {p.name for p in Path(corpus_dir).iterdir()}
+        return {"ok": True, "scanned": len(names), "expected": len(names), "seconds": 1.0,
+                "log": "", "crashers": sorted({t_crash, g_crash} & names),
+                "timeouts": sorted({t_slow, g_slow} & names)}
+    r = _round(tmp_path, 40, find=find)
+    assert r["tuning_all_timeouts"] == [t_slow] and r["gate_all_timeouts"] == [g_slow]
+    lists = json.loads(Path(r["crash_lists"]).read_text())
+    assert lists["tuning_all"]["timeouts"] == [t_slow]
+    assert lists["gate_all"]["timeouts"] == [g_slow]
+    # Timeouts stay in the filtered sets (only crashers are dropped).
+    assert t_slow in _names(r["tuning"]) and g_slow in _names(r["gate"])
+    # The agent's file: the tuning crashers only, never gate data.
+    text = Path(r["tuning_all_crashers_file"]).read_text()
+    assert text == f"{t_crash}\n" and g_crash not in text
+
+
+def test_round_corpus_drops_a_stale_crash_list_before_restaging(tmp_path, monkeypatch):
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 0)
+    r = _round(tmp_path, 40, {"mut_00000003"})
+    assert Path(r["crash_lists"]).exists()
+    # The online dir is reused and this time the filter fails: the old list must
+    # not survive next to the re-staged sets.
+    def broken(**_):
+        return {"ok": False, "crashers": [], "scanned": 0, "expected": 1,
+                "seconds": 0.5, "log": ""}
+    assert _round(tmp_path, 40, find=broken) is None
+    assert not Path(r["crash_lists"]).exists()
+
+
+def test_round_corpus_without_a_time_budget_runs_no_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 0)
+    dirs = []
+    r = _round(tmp_path, 100, dirs=dirs)
+    assert dirs == ["tuning_all", "gate_all"] and r["rate_source"] == "none"
+
+
+def test_round_corpus_keeps_a_crash_a_mixed_batch_would_hide(tmp_path, monkeypatch):
+    """libredwg: a tuning input sorted just before a gate input hid its crash in
+    the old mixed batch. The gate set, scanned on its own, keeps it listed."""
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 0)
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
+    probe = _round(tmp_path, 100, out="probe")
+    m = json.loads(Path(probe["split_manifest"]).read_text())
+    hider, victim = m["tuning_inputs"][0], m["gate_inputs"][0]
+
+    def find(*, out_dir, corpus_dir, fuzz_target, cpu, image):
+        names = {p.name for p in Path(corpus_dir).iterdir()}
+        hidden = hider in names            # the hider in the same batch: no crash
+        crashers = [victim] if victim in names and not hidden else []
+        return {"ok": True, "crashers": crashers, "scanned": len(names),
+                "expected": len(names), "seconds": 1.0, "log": ""}
+    r = _round(tmp_path, 100, find=find)
+    assert r["gate_all_crashers"] == [victim]
+    assert victim in _names(r["gate_all"]) and victim not in _names(r["gate"])
+
+
+def test_round_corpus_smoke_is_drawn_from_the_filtered_tuning_set_unscanned(tmp_path, monkeypatch):
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 3)
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
+    bad = {f"mut_{i:08d}" for i in range(0, 100, 3)}
+    dirs = []
+    r = _round(tmp_path, 100, bad, dirs=dirs)
+    assert "smoke" not in dirs
+    assert _names(r["smoke"]) <= _names(r["tuning"]) and not _names(r["smoke"]) & bad
 
 
 def test_round_corpus_never_uses_an_unfiltered_crasher(tmp_path, monkeypatch):
@@ -695,17 +802,18 @@ def test_round_corpus_never_uses_an_unfiltered_crasher(tmp_path, monkeypatch):
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
     bad = {f"mut_{i:08d}" for i in range(0, 100, 3)}
     r = _round(tmp_path, 100, bad)
-    for k in ("tuning", "gate", "smoke", "checked"):
+    for k in ("tuning", "gate", "smoke"):
         assert not _names(r[k]) & bad, k
 
 
-def test_round_corpus_full_set_gate_filters_the_whole_harvest(tmp_path, monkeypatch):
+def test_round_corpus_full_set_option_has_no_effect(tmp_path, monkeypatch):
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 3)
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
     monkeypatch.setattr(phase3_online.config, "ONLINE_GATE_FULL_SET", True)
-    r = _round(tmp_path, 100, {"mut_00000009"})
-    # sampled before filtering, so a crasher in the sample leaves it one short
-    assert len(_names(r["checked"])) == 99 and 29 <= len(_names(r["tuning"])) <= 30
+    dirs = []
+    r = _round(tmp_path, 100, {"mut_00000009"}, dirs=dirs)
+    assert dirs == ["rate_probe", "tuning_all", "gate_all"]
+    assert r["checked_count"] == len(_names(r["tuning_all"])) + len(_names(r["gate_all"]))
 
 
 def test_round_corpus_smoke_is_five_percent_of_tuning_partition(tmp_path, monkeypatch):
@@ -764,7 +872,8 @@ def test_gate_is_heldout_quarter_when_nothing_needs_shrinking(tmp_path, monkeypa
     r = _round(tmp_path, 100)
     tuning, gate = _names(r["tuning"]), _names(r["gate"])
     assert len(tuning) == 75 and len(gate) == 25
-    assert not gate & tuning and tuning | gate == _names(r["checked"])
+    assert not gate & tuning
+    assert tuning == _names(r["tuning_all"]) and gate == _names(r["gate_all"])
 
 
 @pytest.mark.parametrize("n", [2, 3, 4, 7, 101])
@@ -1571,11 +1680,35 @@ def test_waiting_rounds_are_not_counted_as_attempts(tmp_path):
         "rounds_attempted": 4, "rounds_waiting_for_orphans": 2}
 
 
+# (saved list of the previous best over gate_all/, new build's crashers there,
+#  previous best's rescan or None, new build scan ok, rescan ok)
+_GATE_CASES = {
+    'clean': ([], [], None, True, True),
+    'shared': (['shared_crasher'], ['shared_crasher'], None, True, True),
+    'crash': (['shared_crasher'], ['gate_crasher', 'shared_crasher'],
+              ['shared_crasher'], True, True),
+    'removed': (['shared_crasher'], [], ['shared_crasher'], True, True),
+    'drift-ok': (['shared_crasher'], ['flaky', 'shared_crasher'],
+                 ['flaky', 'shared_crasher'], True, True),
+    'incomplete': ([], [], None, False, True),
+    'prev-incomplete': ([], ['gate_crasher'], [], True, False),
+    'prev-incomplete-shared': ([], ['shared_crasher'], ['shared_crasher'], True, False),
+}
+
+
 @pytest.mark.parametrize('repair', [False, True])
 @pytest.mark.parametrize('full_set', [False, True])
-@pytest.mark.parametrize('gate_result', ['clean', 'crash', 'incomplete'])
+@pytest.mark.parametrize('gate_result', list(_GATE_CASES))
 def test_online_final_validation_uses_current_scope_and_gate_only(monkeypatch, tmp_path, repair, full_set, gate_result):
-    """Corrected scope violations permit gate-only validation, even in full-set mode."""
+    """Corrected scope violations permit gate-only validation, even in full-set mode.
+
+    The crash check is two-way over the UNFILTERED gate set against the crash
+    list the filter saved for it: equal -> one scan, kept; otherwise the
+    previous best is rescanned over the same dir and the decision rests on the
+    rescan -- a new crash rejects (new_crashes), a removed one too
+    (removed_crashes), the rescan's drift alone does not ('drift-ok'). A rescan
+    that stopped early settles only what it showed ('prev-incomplete-shared'
+    kept, 'prev-incomplete' failed)."""
     from lib.source_scope import SourceScopeGuard, SourceScopeViolation
     from sandbox import broker
 
@@ -1589,7 +1722,11 @@ def test_online_final_validation_uses_current_scope_and_gate_only(monkeypatch, t
     monkeypatch.setattr(phase3_online.config, 'ONLINE_FIXED_MUTATION_CORPUS', True)
     rc = {key: 1 for key in ('harvested', 'checked_count', 'crashers_removed',
                             'tuning_count', 'units_per_s', 'budget_secs', 'smoke_count')}
-    rc.update(tuning='tuning', smoke='smoke', checked='checked', gate='gate')
+    saved, new_crashers, rescan_list, cand_ok, prev_ok = _GATE_CASES[gate_result]
+    rc.update(tuning='tuning', smoke='smoke', gate='gate', tuning_all='tuning_all',
+              gate_all='gate_all', crash_lists='crash_lists.json',
+              tuning_all_crashers_file='tuning_all_crashers.txt',
+              tuning_all_crashers=[], gate_all_crashers=list(saved))
     monkeypatch.setattr(phase3_online, 'prepare_round_corpus', lambda **kw: rc)
     monkeypatch.setattr(phase3_online, 'prework_image_for', lambda entry: 'img')
     monkeypatch.setattr(phase3_online, '_gate_replay_rate', lambda directory: None)
@@ -1612,6 +1749,12 @@ def test_online_final_validation_uses_current_scope_and_gate_only(monkeypatch, t
         assert env['PROFILE_CORPUS'] == 'tuning'
         assert env['FUZZ_SOURCE_FOLDS_PREBUILT_MUTATIONS'] == 'tuning'
         assert env['FUZZ_SOURCE_FOLDS_SMOKE_CORPUS_DIR'] == 'smoke'
+        assert env['FUZZ_SOURCE_FOLDS_CRASH_CORPUS_DIR'] == 'tuning_all'
+        assert env['FUZZ_SOURCE_FOLDS_CRASH_LIST'] == 'crash_lists.json'
+        # Agent-facing: the same set and its crasher list (mounted read-only).
+        assert env['FUZZ_SOURCE_FOLDS_TUNING_ALL_DIR'] == 'tuning_all'
+        assert env['FUZZ_SOURCE_FOLDS_TUNING_ALL_CRASHERS'] == 'tuning_all_crashers.txt'
+        assert 'gate_all' not in env.values()
         assert 'gate' not in env.values() and 'checked' not in env.values()
         report = Path(diff_dir) / 'source_scope_violation.json'
         g = SourceScopeGuard(tree, harness='fuzz/target.c', report_path=report)
@@ -1640,20 +1783,22 @@ def test_online_final_validation_uses_current_scope_and_gate_only(monkeypatch, t
     monkeypatch.setattr(phase2_setup, 'optimize_and_build', optimize)
     monkeypatch.setattr(phase2_setup, '_reject_if_optimization_removed_bug', lambda **kw:
         (kw['optimization_ready'], None))
-    crash_checks, crash_reports = [], []
+    crash_checks, crash_reports, scanned_bins = [], [], []
+    prev_best = ctx.previous_best_bin       # the round's starting binary
     def scan_gate(**kwargs):
-        # The combined checked corpus and agent tuning/smoke sets must never
-        # be passed to the final candidate crash check.
-        assert kwargs['corpus_dir'] == 'gate'
+        # Only the unfiltered gate set: never tuning, smoke or the filtered gate.
+        assert kwargs['corpus_dir'] == 'gate_all'
         crash_checks.append(kwargs['corpus_dir'])
-        return {'ok': gate_result != 'incomplete',
-                'scanned': 1 if gate_result == 'incomplete' else 2,
-                'expected': 2,
-                'crashers': ['gate_crasher'] if gate_result == 'crash' else []}
+        scanned_bins.append(kwargs['out_dir'])
+        if kwargs['out_dir'] == prev_best:
+            assert rescan_list is not None, 'rescanned although nothing differed'
+            return {'ok': prev_ok, 'scanned': 2 if prev_ok else 1, 'expected': 2,
+                    'crashers': list(rescan_list)}
+        return {'ok': cand_ok, 'scanned': 2 if cand_ok else 1,
+                'expected': 2, 'crashers': list(new_crashers)}
     def report_gate(**kwargs):
-        assert kwargs['corpus_dir'] == 'gate'
-        assert kwargs['names'] == ['gate_crasher']
-        crash_reports.append(kwargs['corpus_dir'])
+        assert kwargs['corpus_dir'] == 'gate_all'
+        crash_reports.append((kwargs['out_dir'], kwargs['names']))
         return 'gate crash diagnostic'
     monkeypatch.setattr(phase3_online.afl_replay, 'find_crashers', scan_gate)
     monkeypatch.setattr(phase3_online.afl_replay, 'crash_report', report_gate)
@@ -1669,22 +1814,68 @@ def test_online_final_validation_uses_current_scope_and_gate_only(monkeypatch, t
         (kw['optimization_ready'], None))
 
     result = phase3_online.run_round(ctx, phase3_online.OnlineState(), 1)
-    keep = repair and gate_result == 'clean'
+    keep = repair and gate_result in ('clean', 'shared', 'drift-ok', 'prev-incomplete-shared')
     assert result[0] is keep and accepted == [keep]
-    assert crash_checks == (['gate'] if repair else [])
-    assert crash_reports == (['gate'] if repair and gate_result == 'crash' else [])
+    # The previous best is rescanned, over the same gate dir, only when the new
+    # build's list differs from the saved one (and its own scan completed).
+    rescan = repair and rescan_list is not None
+    assert crash_checks == (['gate_all', 'gate_all'] if rescan else
+                            ['gate_all'] if repair else [])
+    if repair:
+        assert scanned_bins[0] != prev_best
+        assert scanned_bins[1:] == ([prev_best] if rescan else [])
+    expected_reports = {'crash': [(phase3_online.os.path.join(ctx.online_dir, 'iter_01', 'bin'),
+                                   ['gate_crasher'])],
+                        'removed': [(prev_best, ['shared_crasher'])]}
+    assert crash_reports == (expected_reports.get(gate_result, []) if repair else [])
     assert gates == ([True] if keep else [])
     prov = json.loads((Path(ctx.online_dir) / 'iter_01/round_provenance.json').read_text())
     outcome = ('rejected-source-scope' if not repair else
-               {'clean': 'kept', 'crash': 'rejected-new-crashes',
-                'incomplete': 'crash-check-failed'}[gate_result])
+               {'clean': 'kept', 'crash': 'rejected-new-crashes', 'shared': 'kept',
+                'removed': 'rejected-removed-crashes', 'drift-ok': 'kept',
+                'incomplete': 'crash-check-failed',
+                'prev-incomplete': 'crash-check-failed',
+                'prev-incomplete-shared': 'kept'}[gate_result])
     assert prov['outcome'] == outcome
     if repair:
-        assert prov['crash_check']['expected'] == 2
+        cc = prov['crash_check']
+        assert cc['expected'] == 2 and cc['crashers'] == new_crashers
+        assert cc['saved_crash_count'] == len(saved)
+        assert cc['new_crashers'] == {'crash': ['gate_crasher']}.get(gate_result, [])
+        assert cc['removed_crashers'] == {'removed': ['shared_crasher']}.get(gate_result, [])
+        assert (cc['previous_best'] is None) is (not rescan)
+        assert 'carry_forward' not in cc
+        check = json.loads((Path(ctx.online_dir) / 'iter_01/source_diff/crash_check.json')
+                           .read_text())
+        assert check['previous_best_bin'] == prev_best and check['gate_dir'] == 'gate_all'
+        assert check['saved'] == sorted(saved) and check['new_build_crashers'] == new_crashers
+        assert check['previous_best_rescan'] == (rescan_list if rescan else None)
+        assert check['drift'] is (gate_result == 'drift-ok')
+    if repair and gate_result == 'prev-incomplete':
+        meta = json.loads((Path(ctx.online_dir) / 'iter_01/setup_metadata.json').read_text())
+        assert meta['failure'] == {
+            'stage': 'crash_check_failed',
+            'reason': "1 differences from the previous best's crash list could not be "
+                      "checked: its rescan ran 1 of 2 inputs"}
+    if repair and gate_result == 'removed':
+        meta = json.loads((Path(ctx.online_dir) / 'iter_01/setup_metadata.json').read_text())
+        assert meta['failure'] == {
+            'stage': 'removed_crashes',
+            'reason': '1 inputs crash the previous best but not the new build'}
+    report = Path(ctx.online_dir) / 'iter_01/source_diff/new_crashes.txt'
+    assert report.exists() is (repair and gate_result == 'crash')
     if repair and gate_result == 'crash':
-        report = Path(ctx.online_dir) / 'iter_01/source_diff/new_crashes.txt'
-        assert 'gate_crasher' in report.read_text()
-        assert 'gate crash diagnostic' in report.read_text()
+        text = report.read_text()
+        assert text.startswith('1 of 2 inputs crash the new build and not the previous best')
+        assert 'gate_crasher' in text and 'gate crash diagnostic' in text
+        # Only the new-only crasher: not the one the previous best shares.
+        assert 'shared_crasher' not in text
+    gone = Path(ctx.online_dir) / 'iter_01/source_diff/removed_crashes.txt'
+    assert gone.exists() is (repair and gate_result == 'removed')
+    if repair and gate_result == 'removed':
+        text = gone.read_text()
+        assert text.startswith('1 of 2 inputs crash the previous best and not the new build')
+        assert 'shared_crasher' in text and 'gate crash diagnostic' in text
     history = Path(ctx.online_dir) / 'iter_01/source_diff/source_scope_history.jsonl'
     assert history.exists()
 
@@ -1720,3 +1911,173 @@ def test_online_round_without_snapshot_skips_before_agent(monkeypatch, tmp_path)
                         pytest.fail("agent cannot start without a held-out split"))
     assert phase3_online.run_round(ctx, phase3_online.OnlineState(), 1) == (False, None, False)
     assert ctx.ledger[-1]["outcome"] == "no-holdout-snapshot"
+
+
+# --- host crash check: this round's unfiltered gate set, then the replay gate --
+def _gate_ctx(tmp_path, monkeypatch):
+    """This round's gate_all/ with saved list ["m3"]. Fill ``verdicts[(bin,
+    gate_dir)]`` with crash lists; every scan and report must run inside the
+    crash_check ledger row."""
+    import contextlib
+    g = tmp_path / "iter_06" / "corpus" / "gate_all"
+    g.mkdir(parents=True)
+    (g / "m3").write_bytes(b"c")
+    ctx = types.SimpleNamespace(entry={}, previous_best_bin="/prev", fuzz_target="t",
+                                profile_cpu=1, online_dir=str(tmp_path))
+    monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
+    in_row, calls, rows, verdicts = [], [], [], {}
+
+    @contextlib.contextmanager
+    def timed(stage, **kw):
+        in_row.append(stage)
+        yield {}
+        in_row.pop()
+        rows.append(stage)
+    monkeypatch.setattr(phase3_online.cpu_ledger, "timed", timed)
+
+    def find(*, out_dir, corpus_dir, **kw):
+        assert in_row == ["crash_check"], "scan outside the crash_check ledger row"
+        calls.append(out_dir)
+        v = verdicts.get((out_dir, corpus_dir), [])
+        crashers, timeouts = (v if isinstance(v, tuple) else (v, []))
+        return {"ok": True, "scanned": 1, "expected": 1,
+                "crashers": list(crashers), "timeouts": list(timeouts)}
+
+    def report(**kw):
+        assert in_row == ["crash_check"], "report outside the crash_check ledger row"
+        return f"report of {kw['out_dir']}"
+    monkeypatch.setattr(phase3_online.afl_replay, "find_crashers", find)
+    monkeypatch.setattr(phase3_online.afl_replay, "crash_report", report)
+    diff_dir = tmp_path / "diff"
+    diff_dir.mkdir()
+    return types.SimpleNamespace(ctx=ctx, rc={"gate_all": str(g), "gate_all_crashers": ["m3"]},
+                                 gate=str(g), calls=calls, rows=rows, verdicts=verdicts,
+                                 diff_dir=str(diff_dir))
+
+
+def test_gate_crash_check_failure_and_reports_are_charged_to_crash_check(tmp_path, monkeypatch):
+    t = _gate_ctx(tmp_path, monkeypatch)
+    t.verdicts.update({("/new", t.gate): ["m3", "n"], ("/prev", t.gate): ["m3"]})
+    record, rej = phase3_online._gate_crash_check(t.ctx, 6, t.rc, "/new", t.diff_dir, None)
+    assert rej == {"stage": "new_crashes",
+                   "reason": "1 inputs crash the new build but not the previous best"}
+    assert (Path(t.diff_dir) / "new_crashes.txt").read_text().endswith("report of /new")
+    assert t.calls == ["/new", "/prev"] and t.rows == ["crash_check"]
+    assert "carry_forward" not in record
+
+
+def test_gate_crash_check_rejects_a_removed_crash_with_the_previous_bests_report(tmp_path, monkeypatch):
+    t = _gate_ctx(tmp_path, monkeypatch)
+    t.verdicts.update({("/prev", t.gate): ["m3"]})              # the new build: none
+    record, rej = phase3_online._gate_crash_check(t.ctx, 6, t.rc, "/new", t.diff_dir, None)
+    assert rej == {"stage": "removed_crashes",
+                   "reason": "1 inputs crash the previous best but not the new build"}
+    text = (Path(t.diff_dir) / "removed_crashes.txt").read_text()
+    assert text.startswith("1 of 1 inputs crash the previous best and not the new build")
+    assert text.endswith("report of /prev")
+    assert record["removed_crashers"] == ["m3"] and record["removed_crash_count"] == 1
+    check = json.loads((Path(t.diff_dir) / "crash_check.json").read_text())
+    assert check["saved"] == ["m3"] and check["previous_best_rescan"] == ["m3"]
+    assert check["new_build_crashers"] == [] and check["removed"] == ["m3"]
+
+
+def _round_harness(monkeypatch, tmp_path, *, speed_ok, verdicts):
+    """run_round 3 with a real gate_all/ (saved list empty); ``verdicts[role]``
+    give the scans' crash lists (role: new / prev)."""
+    ctx = _prebuild_round_ctx(tmp_path)
+    cur = tmp_path / "cur_gate_all"
+    cur.mkdir()
+    (cur / "c1").write_bytes(b"c")
+    rc = {k: 1 for k in ("harvested", "checked_count", "crashers_removed",
+                         "tuning_count", "units_per_s", "budget_secs", "smoke_count")}
+    rc.update(tuning="tuning", smoke="smoke", gate="gate", tuning_all="tuning_all",
+              crash_lists="crash_lists.json", gate_all=str(cur), tuning_all_crashers=[],
+              gate_all_crashers=[])
+    monkeypatch.setattr(phase3_online.config, "ONLINE_FIXED_MUTATION_CORPUS", True)
+    monkeypatch.setattr(phase3_online, "prepare_round_corpus", lambda **kw: rc)
+    monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
+    monkeypatch.setattr(phase3_online, "_gate_replay_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {})
+    monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
+    monkeypatch.setattr(phase3_online, "_carry_forward_agent_memory", lambda *a: False)
+    monkeypatch.setattr(phase3_online, "_write_cpu_cost_summary", lambda c: None)
+    monkeypatch.setattr(phase3_online, "_write_cumulative_diff", lambda *a: None)
+    monkeypatch.setattr(phase2_setup, "optimizer_provenance", lambda: {})
+    accepted = []
+    monkeypatch.setattr(phase3_online, "apply_round_outcome", lambda ready, **kw:
+                        accepted.append(ready) or kw["previous_best_bin"])
+
+    def optimize(source, target, diff_dir, **kwargs):
+        (Path(diff_dir) / "optimization.diff").write_text("diff --git a/x b/x\n")
+        return True
+    monkeypatch.setattr(phase2_setup, "optimize_and_build", optimize)
+    monkeypatch.setattr(phase2_setup, "_reject_if_optimization_removed_bug",
+                        lambda **kw: (kw["optimization_ready"], None))
+    events, prev = [], ctx.previous_best_bin
+
+    def find(*, out_dir, corpus_dir, **kw):
+        role = "prev" if out_dir == prev else "new"
+        assert corpus_dir == str(cur)
+        events.append(("scan", role))
+        return {"ok": True, "scanned": 1, "expected": 1,
+                "crashers": list(verdicts.get(role, []))}
+    monkeypatch.setattr(phase3_online.afl_replay, "find_crashers", find)
+    monkeypatch.setattr(phase3_online.afl_replay, "crash_report", lambda **kw: "r")
+    monkeypatch.setattr(phase2_setup, "run_replay_speedup", lambda **kw: events.append(
+        ("speed",)) or {"replay_speedup": 1.3 if speed_ok else 1.0, "partial": False,
+                        "baseline": {"median_time_s": 1}, "optimized": {"median_time_s": 1}})
+    monkeypatch.setattr(phase2_setup, "_reject_if_no_replay_speedup", lambda **kw: (
+        kw["optimization_ready"] and speed_ok,
+        None if speed_ok else {"stage": "replay_speedup", "reason": "slow"}))
+    phase3_online.run_round(ctx, phase3_online.OnlineState(), 3)
+    prov = json.loads((Path(ctx.online_dir) / "iter_03/round_provenance.json").read_text())
+    return events, accepted, prov
+
+
+def test_the_gate_crash_check_runs_before_the_replay_gate(monkeypatch, tmp_path):
+    events, accepted, prov = _round_harness(monkeypatch, tmp_path, speed_ok=True, verdicts={})
+    assert events == [("scan", "new"), ("speed",)]
+    assert accepted == [True] and prov["outcome"] == "kept"
+
+
+def test_a_gate_crash_rejection_skips_the_replay_gate(monkeypatch, tmp_path):
+    events, accepted, prov = _round_harness(monkeypatch, tmp_path, speed_ok=True,
+                                            verdicts={"new": ["c1"], "prev": []})
+    assert events == [("scan", "new"), ("scan", "prev")]
+    assert accepted == [False] and prov["outcome"] == "rejected-new-crashes"
+
+
+def test_no_carry_forward_scans_earlier_rounds_gate_sets(monkeypatch, tmp_path):
+    # An earlier round's gate set on disk is never read: only this round's.
+    old = Path(_prebuild_round_ctx(tmp_path).online_dir) / "iter_01" / "corpus" / "gate_all"
+    old.mkdir(parents=True)
+    (old / "m1").write_bytes(b"x")
+    (old.parent / phase3_online.CRASH_LISTS_FILE).write_text(json.dumps(
+        {"gate_all": {"ok": True, "crashers": ["m1"]}}))
+    events, accepted, prov = _round_harness(monkeypatch, tmp_path, speed_ok=True, verdicts={})
+    assert events == [("scan", "new"), ("speed",)] and accepted == [True]
+    assert "carry_forward" not in prov["crash_check"]
+
+
+
+def test_gate_check_counts_an_old_crash_the_new_build_times_out_on_as_removed(tmp_path, monkeypatch):
+    t = _gate_ctx(tmp_path, monkeypatch)
+    t.verdicts.update({("/new", t.gate): ([], ["m3"]), ("/prev", t.gate): (["m3"], [])})
+    record, rej = phase3_online._gate_crash_check(t.ctx, 6, t.rc, "/new", t.diff_dir, None)
+    assert rej["stage"] == "removed_crashes"
+    check = json.loads((Path(t.diff_dir) / "crash_check.json").read_text())
+    assert check["new_build_timeouts"] == ["m3"] and check["removed"] == ["m3"]
+    assert check["timeouts"] == [{"input": "m3", "candidate": "timeout", "old": "crash"}]
+    assert record["timeout_count"] == 1 and record["timeout_involved_count"] == 1
+
+
+def test_gate_check_ignores_a_new_crash_where_the_previous_best_timed_out(tmp_path, monkeypatch):
+    t = _gate_ctx(tmp_path, monkeypatch)
+    t.rc["gate_all_timeouts"] = ["slow"]
+    t.verdicts.update({("/new", t.gate): (["m3", "slow"], [])})
+    record, rej = phase3_online._gate_crash_check(t.ctx, 6, t.rc, "/new", t.diff_dir, None)
+    # Saved: m3 crashes, slow times out -> the saved-list shortcut accepts.
+    assert rej is None and t.calls == ["/new"]
+    check = json.loads((Path(t.diff_dir) / "crash_check.json").read_text())
+    assert check["saved_timeouts"] == ["slow"]
+    assert check["timeouts"] == [{"input": "slow", "candidate": "crash", "old": "timeout"}]

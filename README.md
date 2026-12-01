@@ -131,13 +131,29 @@ only tuning inputs; the final host replay compares both binaries on held-out
 inputs. A fixed snapshot keeps the same partition across later rounds. If time
 or unit limits shrink tuning to x% of its partition, final replay uses x% of the
 held-out partition too, rounded to whole inputs with at least one per partition.
-Crash filtering drops inputs in place without moving them between partitions;
-an empty surviving partition skips the round. `corpus/split_manifest.json`
-records the seed, original partitions, sampling fraction, and surviving input
-membership. It and the held-out corpus stay outside the optimizer mounts.
-The final candidate crash check and replay timing both use only the held-out
-gate set; tuning and smoke inputs are not rerun by the final host crash check.
-`ONLINE_GATE_FULL_SET=1` expands only pre-optimization crash filtering against
-the active binary, not either final gate check. Online rounds without a usable
+Each partition's selected inputs are staged unfiltered (`corpus/tuning_all/`,
+`corpus/gate_all/`), and the previous best is scanned over each set whole and on
+its own, because a crash can depend on what ran before an input in the same scan.
+Both crash lists are saved in `corpus/crash_lists.json`.
+The filtered `tuning/` and `gate/` drop those crashers in place without moving
+inputs between partitions; an empty surviving partition skips the round. Smoke
+is a sample of the filtered tuning set. `corpus/split_manifest.json` records the
+seed, original partitions, sampling fraction, surviving input membership and
+both crash lists. It and the held-out corpus stay outside the optimizer mounts.
+
+Crash checks are two-way: a build is refused if it crashes on inputs the
+reference binary does not, or no longer crashes on inputs it does (a removed
+crash hides a bug). The agent's mark-best checks `tuning_all/` against the kept
+best. The host checks the final build over this round's `gate_all/`, then the
+replay gate times it on the filtered `gate/`. Each check scans the new build
+once and rescans the previous best only when the two crash lists differ.
+Each scan records crash, timeout (AFL's own) or ran fine per input; timeouts
+decide nothing, except that an old crash the new build times out on counts as
+removed. Rejections are recorded as
+`rejected-new-crashes`, `rejected-removed-crashes` or `crash-check-failed`.
+Online, the agent also sees `tuning_all/` read-only (`/work/tuning-all`) with the
+list of its inputs that crash the round's starting binary, for its own checks;
+the filtered fixed corpus stays what timing and profiling use.
+`ONLINE_GATE_FULL_SET` no longer has an effect. Online rounds without a usable
 snapshot skip instead of falling back to single-corpus tuning and acceptance.
 Standalone phase 2 retains its existing single-corpus workflow.

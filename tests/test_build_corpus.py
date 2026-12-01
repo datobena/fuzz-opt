@@ -126,8 +126,8 @@ def test_run_build_corpus_freezes_snapshot_after_growing(tmp_path, monkeypatch):
     monkeypatch.setattr(bc, "_run", fake_run)
     assert bc.run_build_corpus(_args(tmp_path, grow, snap, art)) == 0
 
-    # Snapshot frozen AFTER grow: seed + discovered unit.
-    assert sorted(p.name for p in snap.iterdir()) == ["unit_00000000", "unit_00000001"]
+    # Snapshot frozen AFTER grow: seed + discovered unit, each under its own name.
+    assert sorted(p.name for p in snap.iterdir()) == ["disc_0", "s0"]
     md = json.loads((art / "corpus_build_metadata.json").read_text())
     assert md["seeded_from_merged"] == 1
     assert md["crash_filter_ran"] is False
@@ -147,8 +147,8 @@ def test_run_build_corpus_filters_crashers_only_when_bulk_crashes(tmp_path, monk
     def fake_run(cmd, *, timeout=None):
         script = cmd[-1]
         if "REMOVED=" in script:                      # per-unit filter
-            # remove the second copied unit to simulate dropping a crasher
-            (grow / "unit_00000001").unlink(missing_ok=True)
+            # drop the crasher (copied under its own name)
+            (grow / "bad").unlink(missing_ok=True)
             return subprocess.CompletedProcess(cmd, 0, "REMOVED=1 KEPT=1", "")
         if "-runs=0" in script:                       # bulk replay -> crash
             return subprocess.CompletedProcess(cmd, 1, "", "AddressSanitizer: heap-use-after-free")
