@@ -154,6 +154,31 @@ def test_iter_samples_reads_headers_periods_and_chains():
     assert len(got[0][1]) == 2 and len(got[1][1]) == 1
 
 
+def test_keep_comm_builds_the_table_from_the_targets_samples_only(tmp_path, fake_binary):
+    """afl-timer mode: the timer's own samples (comm afl-timer) never reach the
+    table, but the whole dump is still checked against perf report's count."""
+    text = (sample([fr("next_char"), fr("parse_doc")], period=600)
+            + sample([lib("__libc_write")], period=300, comm="afl-timer", pid=5)
+            + sample([fr("skip_blanks"), fr("parse_doc")], period=400))
+    ip_text = (ip_line(fr("next_char"), period=600)
+               + ip_line(lib("__libc_write"), period=300, comm="afl-timer", pid=5)
+               + ip_line(fr("skip_blanks"), period=400))
+    res = build(tmp_path, text, ip_text, keep_comm="demo", expected_samples=3)
+    assert res["totals"]["samples"] == 2 and res["totals"]["period"] == 1000
+    assert res["totals"]["other_comm_samples"] == 1
+    assert row(res, "next_char")["caused_pct"] == 60.0
+    assert all("libc" not in (r["dso"] or "") for r in res["functions"])
+    # Without the filter the same dump keeps all three samples.
+    res = build(tmp_path, text, ip_text, expected_samples=3)
+    assert res["totals"]["samples"] == 3 and res["totals"]["other_comm_samples"] == 0
+
+
+def test_keep_comm_with_no_matching_sample_fails_loudly(tmp_path, fake_binary):
+    text = sample([lib("__libc_write")], comm="afl-timer")
+    with pytest.raises(ht.HotspotError, match="named 'demo'"):
+        build(tmp_path, text, keep_comm="demo")
+
+
 def test_build_dsos_are_the_target_and_shared_libraries_under_out():
     assert ht.is_build_dso("/out/demo", "demo")
     assert ht.is_build_dso("/out/src/shared/libsystemd-shared-255.so", "demo")

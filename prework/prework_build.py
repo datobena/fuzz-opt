@@ -466,11 +466,20 @@ def upstream_compile_args(*, image: str, source_dir: str | None, out_dir: str,
     return args
 
 
+def memory_cap_args(memory: str | None) -> list[str]:
+    """``--memory M --memory-swap M`` for a hard cap (no swap on top), or [] for
+    None/"" -- the uncapped form every campaign build uses."""
+    if not memory:
+        return []
+    return ["--memory", str(memory), "--memory-swap", str(memory)]
+
+
 def build_prework_rebuild_command(
     *, image: str, source_dir: str, out_dir: str, project: str,
     cpu: int | str | None = None, ccache_dir: str | None = None,
     sanitizer: str = "address", language: str = "c++",
-    cpu_accounting: bool = False,
+    cpu_accounting: bool = False, memory: str | None = None,
+    labels: dict | None = None,
 ) -> list[str]:
     """`docker run <prework image> compile` of the modified source.
 
@@ -495,17 +504,29 @@ def build_prework_rebuild_command(
     charges actual core-seconds, not cores x wall (lib/cgroup_cpu.py). ARVO's
     bare-``compile`` entrypoint has no shell to carry the read, so it is left as
     is and the caller falls back to the cores-x-wall estimate.
+
+    ``memory`` (the prework double-rebuild check only, prework/rebuild_check.py):
+    a hard container memory cap (``--memory`` and ``--memory-swap``, same value).
+    It changes no compile input. None (every campaign build) -> the command is
+    exactly as before. ``labels`` (the same check only): docker labels on the
+    build container, so a launcher can see the check is running; None -> as
+    before.
     """
+    # sandbox.launch.label_args: [] for None/{} (every campaign build).
+    from sandbox.launch import label_args
+    mem_args = memory_cap_args(memory) + label_args(labels)
     if is_fuzzbench_image(image):
         return fuzzbench_build_command(
             image=image, source_dir=source_dir, out_dir=out_dir, cpu=cpu,
-            ccache_dir=ccache_dir, cpu_stat=cpu_accounting)
+            ccache_dir=ccache_dir, cpu_stat=cpu_accounting,
+            **({"extra_docker_args": mem_args} if mem_args else {}))
     if ccache_dir and not is_upstream_image(image):
         raise ValueError(
             "ccache_dir is only supported for FuzzBench-parity and upstream images")
     cmd = ["docker", "run", "--rm", "--privileged"]
     if cpu is not None:
         cmd += ["--cpuset-cpus", str(cpu)]
+    cmd += mem_args
     if is_upstream_image(image):
         cmd += upstream_compile_args(image=image, source_dir=source_dir,
                                      out_dir=out_dir, project=project,
@@ -525,6 +546,7 @@ def rebuild_with_prework_image(
     *, entry: dict, source_dir: str, out_dir: str, cpu: int | str | None = None,
     capture_log: bool = False, timeout: int = BUILD_TIMEOUT_SECS,
     ccache_dir: str | None = None, cpu_accounting: bool = False,
+    memory: str | None = None, labels: dict | None = None,
 ) -> bool | tuple[bool, str]:
     """Rebuild the target from a modified tree. Mirrors the old n132 signature.
 
@@ -535,6 +557,10 @@ def rebuild_with_prework_image(
     ``cpu_accounting`` makes the build report its own cgroup CPU usage (FuzzBench
     and upstream only), so the caller can charge actual core-seconds instead of
     cores x wall; the marker lands in the returned log (lib/cgroup_cpu.py).
+
+    ``memory`` / ``labels``: container memory cap and docker labels, for the
+    prework double-rebuild check only (build_prework_rebuild_command); None
+    leaves every campaign build unchanged.
     """
     image = prework_image_for(entry)
     project = entry["project"]
@@ -543,7 +569,9 @@ def rebuild_with_prework_image(
         return _rebuild_fuzzbench(image=image, project=project, source_dir=source_dir,
                                   out_dir=out_dir, cpu=cpu, capture_log=capture_log,
                                   timeout=timeout, ccache_dir=ccache_dir,
-                                  cpu_accounting=cpu_accounting)
+                                  cpu_accounting=cpu_accounting,
+                                  **({"memory": memory} if memory else {}),
+                                  **({"labels": labels} if labels else {}))
     if ccache_dir and not is_upstream_image(image):
         raise ValueError("ccache_dir is only supported for FuzzBench and upstream targets")
     if ccache_dir:
@@ -565,7 +593,8 @@ def rebuild_with_prework_image(
         image=image, source_dir=source_dir, out_dir=out_dir,
         project=project, cpu=cpu,
         sanitizer=sanitizer_of(entry), language=language_of(entry),
-        ccache_dir=ccache_dir, cpu_accounting=cpu_accounting,
+        ccache_dir=ccache_dir, cpu_accounting=cpu_accounting, memory=memory,
+        labels=labels,
     )
     logger.info("Rebuilding %s in %s", project, image)
     # An upstream ccache dir is written by root-in-container too (cache + statslog).
@@ -596,7 +625,8 @@ def rebuild_with_prework_image(
 def _rebuild_fuzzbench(
     *, image: str, project: str, source_dir: str, out_dir: str, cpu: int | str | None,
     capture_log: bool, timeout: int, ccache_dir: str | None = None,
-    cpu_accounting: bool = False,
+    cpu_accounting: bool = False, memory: str | None = None,
+    labels: dict | None = None,
 ) -> bool | tuple[bool, str]:
     """FuzzBench-parity rebuild. The source is mounted read-only and copied inside
     the container, so the host tree is never written: no artifact cleaning before,
@@ -607,7 +637,8 @@ def _rebuild_fuzzbench(
         Path(ccache_dir).mkdir(parents=True, exist_ok=True)
     cmd = build_prework_rebuild_command(
         image=image, source_dir=source_dir, out_dir=out_dir, project=project, cpu=cpu,
-        ccache_dir=ccache_dir, cpu_accounting=cpu_accounting,
+        ccache_dir=ccache_dir, cpu_accounting=cpu_accounting, memory=memory,
+        labels=labels,
     )
     owned = [out_dir] + ([ccache_dir] if ccache_dir else [])
     logger.info("Rebuilding %s in %s (FuzzBench aflplusplus build%s)", project, image,

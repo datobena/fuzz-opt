@@ -30,7 +30,6 @@ import re
 import shlex
 import shutil
 import socket
-import statistics
 import subprocess
 import sys
 import threading
@@ -360,65 +359,59 @@ def _build_command(ctx: BrokerContext) -> list[str]:
     ]
 
 
-def _replay_command(ctx: BrokerContext, out_dir: str | None = None) -> list[str]:
-    """Deterministic corpus replay via afl-showmap.
+def _timer_command(ctx: BrokerContext, out_dirs: list[str], passes: int,
+                   timer_path: str) -> list[str]:
+    """One afl-timer run over ``ctx.corpus_dir``: every input, ``passes`` whole
+    passes per build, the builds' passes alternating and which build goes
+    first alternating per pass, each pass on a fresh fork server and in its
+    own shuffled input order, the same for both builds, seeded from a hash of
+    the input set (tools/afl_timer).
 
-    afl-showmap -i replays every file in a directory exactly once through the
-    forkserver -- the AFL analogue of libFuzzer's -runs=0, and the measurement
-    the replay-speedup gate is built on. Pinned to one CPU so timings are stable.
-    ``out_dir`` selects which built /out to replay (default: the candidate); the
-    kept-best path passes best_dir here too.
+    afl-timer times each input inside the fork-server run call -- the target and
+    its sanitizer, from the fork-server snapshot as in live fuzzing, with none
+    of afl-showmap's per-input map processing, which dominated large-map targets
+    (openssl 91.7 us/input under afl-showmap -C against 37 us live). One build
+    (the noise floor) or two (the gate, the agent's replay_time: kept best and
+    candidate in ONE container, so they share its start-up and machine state).
 
-    afl-showmap itself is timed INSIDE the container (the ``__REPLAY_NS__``
-    marker), so container start-up never enters the number -- see _parse_replay_ns.
+    The builds are mounted at /b/0 and /b/1, paths of equal length, so neither
+    build's argv shifts its initial stack against the other's. ``timer_path``
+    is the image's cached afl-timer (lib/afl_timer.ensure_timer). The per-exec
+    timeout and harness argument are the trials' (lib/afl_timer). Pinned to one
+    CPU. The sanitizer env is the replay's as before: the fuzzer's own set,
+    with symbolize=0 (a sanitizer finding would otherwise spawn llvm-symbolizer,
+    42-52% of a pass on assimp and PcapPlusPlus, work no fold can reduce), or
+    an upstream target's own kind's options (ctx.sanitizer_env). It must stay
+    identical to the profiler's env (replay_fuzzer_profile.py) or the hotspot
+    ranking and this gate describe different workloads.
+
+    No AFL_MAP_SIZE export, unlike the afl-showmap commands: afl-timer sizes
+    each build's map the way afl-fuzz does.
     """
-    out_dir = out_dir or ctx.out_dir
+    from lib import afl_timer
+
+    mounts: list[str] = []
+    targets: list[str] = []
+    for i, d in enumerate(out_dirs):
+        mounts += ["-v", f"{Path(d).absolute()}:/b/{i}:ro"]
+        targets += ["-b", shlex.quote(f"/b/{i}/{ctx.fuzz_target}")]
+    args = " ".join(shlex.quote(a) for a in afl_timer.target_args(ctx.image))
     return [
         "docker", "run", "--rm", "--privileged",
         "--cpuset-cpus", str(ctx.cpu),
-        # No core dumps: these containers run the target too, and a
-        # smoke/replay that crashes would otherwise dump its image
-        # synchronously. See phase3_runner for the full reasoning.
+        # No core dumps: these containers run the target too, and a run that
+        # crashes would otherwise dump its image synchronously. See
+        # phase3_runner for the full reasoning.
         "--ulimit", "core=0",
-        "-v", f"{Path(out_dir).absolute()}:/out:ro",
+        "-v", f"{Path(timer_path).absolute()}:{afl_timer.IN_CONTAINER}:ro",
+        *mounts,
         "-v", f"{Path(ctx.corpus_dir).absolute()}:/corpus:ro",
         "--entrypoint", "/bin/bash", ctx.image, "-lc",
         "export AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 "
         "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 "
-        # symbolize=0: a sanitizer finding otherwise spawns llvm-symbolizer to
-        # turn addresses into file:line by parsing the binary's DWARF. Measured
-        # at 42-52% of a replay pass on assimp and PcapPlusPlus -- work no source
-        # fold can reduce, which dilutes every speedup ratio and adds variance
-        # (its cost scales with how many reports fire). Execution is unchanged:
-        # same code runs, same bugs detected, reports just carry raw addresses.
-        # The rest is the fuzzer's own sanitizer set, leak checking included
-        # (config.REPLAY_ASAN_OPTIONS), so the gate executes what the fuzzer
-        # executes. Must stay identical to the profiler's env
-        # (replay_fuzzer_profile.py) or the hotspot ranking and this gate
-        # describe different workloads. An upstream target exports its own
-        # kind's options instead (ctx.sanitizer_env), the trials' set.
         f"{_sanitizer_assignments(ctx)}"
-        # -C (collect-coverage) is REQUIRED with -i <dir>. Without it afl-showmap
-        # treats -o as a DIRECTORY to write one bitmap per input into, so
-        # `-o /dev/null` aborts instantly with
-        #   SYSTEM ERROR : cannot create output directory /dev/null (File exists)
-        # and the call still returns a plausible-looking wall-clock. Every fold
-        # was then accepted or rejected on ~0.5s of start-up failure rather than
-        # on execution time. With -C the whole corpus is replayed and -o is a
-        # single file, so /dev/null is valid and no per-input I/O pollutes the
-        # timing.
-        f"{_map_size_prefix(ctx)}"
-        # Time afl-showmap INSIDE the container. The outer `docker run` wall clock
-        # carries container start-up (~0.37s of a 0.6s zlib pass, more under load),
-        # which compresses every speedup toward 1.0 and adds noise (zlib: 1.04x at
-        # 2.0% outer vs 1.11x at 0.4% inner). The marker goes to stderr so it never
-        # disturbs afl-showmap's own stdout; _parse_replay_ns reads it, and a
-        # missing marker fails the measurement loudly. The exit code stays
-        # afl-showmap's (rc), so a target timeout still reads as one.
-        "s=$(date +%s%N); "
-        f"/out/afl-showmap -C -i /corpus -o /dev/null -t 5000+ -m none -- "
-        f"/out/{ctx.fuzz_target}; rc=$?; e=$(date +%s%N); "
-        'echo "__REPLAY_NS__ $((e-s))" >&2; exit $rc',
+        f"exec {afl_timer.IN_CONTAINER} -i /corpus -t {afl_timer.exec_timeout_ms()} "
+        f"-k {int(passes)} {' '.join(targets)} -- {args}".rstrip(),
     ]
 
 
@@ -437,27 +430,6 @@ def _map_size_prefix(ctx: BrokerContext) -> str:
         return ""
     return (f"m=$(AFL_DUMP_MAP_SIZE=1 /out/{ctx.fuzz_target} 2>/dev/null); "
             f'case "$m" in ""|*[!0-9]*) ;; *) export AFL_MAP_SIZE=$m;; esac; ')
-
-
-_REPLAY_NS_RE = re.compile(r"__REPLAY_NS__\s+(\d+)")
-
-
-def _parse_replay_ns(blob: str) -> float | None:
-    """Seconds measured INSIDE the replay container, from the ``__REPLAY_NS__``
-    marker _replay_command wraps afl-showmap to print on stderr.
-
-    None when the marker is absent -- a run that never reached the timed command,
-    e.g. afl-showmap aborting before the forkserver. The caller then fails the
-    measurement rather than trust the outer `docker run` wall clock, which is
-    mostly container start-up and would read as a very fast binary.
-    """
-    m = _REPLAY_NS_RE.search(blob or "")
-    if not m:
-        return None
-    try:
-        return int(m.group(1)) / 1e9
-    except (ValueError, OverflowError):
-        return None
 
 
 def _run_build(ctx: BrokerContext) -> tuple[bool, str]:
@@ -1062,93 +1034,62 @@ def _run_smoke(ctx: BrokerContext) -> tuple[bool, str]:
     return rc == 0, blob
 
 
-def _timed_replay(ctx: BrokerContext, out_dir: str) -> float | None:
-    """One replay pass over the fixed corpus; IN-CONTAINER seconds, or None if it
-    did not actually execute the corpus.
-
-    The time comes from the ``__REPLAY_NS__`` marker afl-showmap is wrapped to
-    print (_parse_replay_ns), NOT from the outer ``docker run`` wall clock, so
-    container start-up never sits in the number. None when afl-showmap printed no
-    coverage line (it failed before the forkserver, and the elapsed time is pure
-    start-up cost, indistinguishable from a very fast binary), when the timing
-    marker is missing, or on a timeout / the session's end. The outer wall time is
-    kept in the audit log only -- never used as a fallback timing.
-    """
-    t0 = time.monotonic()
-    rc, blob = _run(_replay_command(ctx, out_dir), REPLAY_TIMEOUT_SECS, ctx)
-    outer_s = time.monotonic() - t0
-    inner_s = _parse_replay_ns(blob)
-    _audit(ctx, "replay",
-           f"dir={out_dir} rc={rc} inner_s={inner_s} outer_s={outer_s:.3f}\n"
-           f"{blob[-2000:]}")
-    if rc in (124, SESSION_ENDED_RC):
-        return None
-    if "coverage of" not in blob and "Captured" not in blob:
-        logger.error("replay produced no coverage report; refusing to time it: %s",
-                     blob[-300:])
-        return None
-    if inner_s is None:
-        logger.error("replay produced no in-container timing marker; refusing to "
-                     "time it: %s", blob[-300:])
-        return None
-    return inner_s
-
-
 def _run_replay(ctx: BrokerContext, repeats: int) -> dict | None:
-    """Time the candidate /out and the kept-best binary SIDE BY SIDE, and report
-    the candidate's speedup against the best (or None on failure).
+    """Time the kept-best binary and the candidate /out SIDE BY SIDE in one
+    afl-timer run, and report the candidate's speedup against the best (or None
+    on failure).
 
-    Each of ``repeats`` pairs times the kept best and the candidate back to back,
-    alternating which goes first (best,candidate then candidate,best, ...), so
-    machine drift (turbo / memory-bandwidth / thermal from neighbour cores) hits
-    both equally within a pair. ``speedup_vs_best`` is the median over pairs of
-    best_i / candidate_i; ``seconds`` and ``best_seconds`` are the medians of the
-    candidate's and the best's own passes. This fixes three faults of the old
-    reference/anchor math at once: two timings per comparison instead of four, no
-    assumption that drift scales both binaries equally, and no selection-biased
-    "lucky best" stored number.
+    The run alternates whole passes, ``repeats`` each, best first in even
+    passes and the candidate first in odd ones, each on a fresh fork server and
+    in its own shuffled input order (the same for both builds), so machine
+    drift (turbo / memory-bandwidth / thermal from neighbour cores) hits both
+    alike. Each input's time per build is its mean over the passes, a
+    timed-out run counted at the exec timeout (-t), so a change that makes
+    inputs hang loses that time here, as it does in the gate; an input that
+    crashed in any pass of either build is left out of both builds' totals
+    (lib/afl_replay.analyze_timer_run; crashes are the crash check's).
+    ``seconds`` and ``best_seconds`` are the candidate's and the best's totals
+    over that common set, ``speedup_vs_best`` their ratio best / candidate.
 
     The whole measurement holds the core lock so no build (this process or the
-    harness rebuild) can slip between passes and skew it.
+    harness rebuild) can slip into it and skew it.
     """
     if not ctx.best_ready or not ctx.best_dir:
         # Nothing to beat yet. In the non-online path the first successful build
         # establishes best, so a replay_time before any build cannot be timed.
         logger.error("replay_time requested before a kept-best binary exists")
         return None
-    best_times: list[float] = []
-    cand_times: list[float] = []
+    from lib import afl_replay
+
     with core_lock(ctx.cpu):
-        for i in range(repeats):
-            if i % 2 == 0:
-                e_best = _timed_replay(ctx, ctx.best_dir)
-                if e_best is None:
-                    return None
-                e_cand = _timed_replay(ctx, ctx.out_dir)
-                if e_cand is None:
-                    return None
-            else:
-                e_cand = _timed_replay(ctx, ctx.out_dir)
-                if e_cand is None:
-                    return None
-                e_best = _timed_replay(ctx, ctx.best_dir)
-                if e_best is None:
-                    return None
-            best_times.append(e_best)
-            cand_times.append(e_cand)
-    if not cand_times or not best_times:
-        return None
-    ratios = [b / c for b, c in zip(best_times, cand_times) if c > 0]
+        try:
+            # The old per-pass container timeout, for all 2 x repeats passes.
+            m = afl_replay.time_builds(ctx, [ctx.best_dir, ctx.out_dir], repeats,
+                                       timeout=REPLAY_TIMEOUT_SECS * 2 * repeats)
+        except Exception as e:  # noqa: BLE001 - any failure is "not measured"
+            logger.error("replay_time failed; refusing to time it: %s", str(e)[-300:])
+            _audit(ctx, "replay", f"afl-timer replay failed: {e}")
+            return None
+    best, cand = m["builds"]
     out = {
-        "speedup_vs_best": statistics.median(ratios) if ratios else None,
-        "seconds": statistics.median(cand_times),
-        "best_seconds": statistics.median(best_times),
+        "speedup_vs_best": m["speedup"],
+        "seconds": cand["cost_s"],
+        "best_seconds": best["cost_s"],
     }
     _audit(ctx, "replay",
            "best-vs-candidate pairs (best_s, cand_s): "
            + ", ".join(f"({b:.4f},{c:.4f})"
-                       for b, c in zip(best_times, cand_times))
-           + f" -> speedup_vs_best={out['speedup_vs_best']}")
+                       for b, c in zip(best["pass_s"], cand["pass_s"]))
+           + f" -> speedup_vs_best={out['speedup_vs_best']}"
+           + f"; inputs={m['inputs']} clean={m['clean']} dropped={m['dropped']}"
+           + f" best crashed={best['crashed_inputs']} timeouts={best['timeout_inputs']}"
+           + f" (runs {best['timeout_runs']}, charged at {m['exec_timeout_ms']} ms:"
+           + f" {best['charged_timeout_runs']})"
+           + f" cand crashed={cand['crashed_inputs']} timeouts={cand['timeout_inputs']}"
+           + f" (runs {cand['timeout_runs']}, charged: {cand['charged_timeout_runs']})"
+           + f" pass_order={m['pass_order']} order_seed={m['order_seed']}"
+           + f" fsrv_starts={m['fsrv_starts']} fsrv_overhead_s={m['fsrv_overhead_s']:.3f}"
+           + f" outer_s={m['outer_s']:.3f}")
     return out
 
 

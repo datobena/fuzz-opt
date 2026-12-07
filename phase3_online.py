@@ -299,17 +299,64 @@ CRASH_LISTS_FILE = "crash_lists.json"
 TUNING_CRASHERS_FILE = "tuning_all_crashers.txt"
 
 
-def _gate_replay_rate(experiment_dir) -> float | None:
-    """Inputs/s the replay gate last measured on this target, or None."""
+# Where the last round's crash-scan rate is remembered: in the optimizer's own
+# online dir (ctx.online_dir -- optimized/online/trials/trial_NN in per-trial
+# mode), never the experiment dir. All per-trial optimizers share the
+# experiment dir, and trials scan at different speeds (different best binaries
+# and inputs), so a shared file sized one trial's sets from whichever trial's
+# round finished last -- up to several times too large.
+CRASH_SCAN_RATE_FILE = "crash_scan_rate.json"
+
+
+def _crash_scan_rate(state_dir) -> float | None:
+    """Inputs/s this optimizer's last round's whole-set crash scans
+    (afl-showmap, the previous best over tuning_all/ and gate_all/) ran at, or
+    None (its first round: prepare_round_corpus then probes). ``state_dir`` is
+    the optimizer's own online dir (ctx.online_dir). Round sets are sized from
+    this, not from the gate's afl-timer rate: the budget bounds the afl-showmap
+    scans and smoke runs over those sets, and afl-timer runs up to ~2.5x faster
+    than they do on large-map targets, so sets sized from its rate overrun the
+    budget by that factor."""
     try:
-        d = json.loads(phase2_setup._replay_rate_path(experiment_dir).read_text())
+        d = json.loads((Path(state_dir) / CRASH_SCAN_RATE_FILE).read_text())
         return float(d.get("units_per_s") or 0) or None
     except (OSError, ValueError, TypeError):
         return None
 
 
+def _record_crash_scan_rate(state_dir, round_corpus: dict) -> None:
+    """Remember the round's crash-scan rate (prepare_round_corpus's
+    ``scan_units_per_s``) in ``state_dir`` (ctx.online_dir) for sizing this
+    optimizer's next round's sets. Written to a unique temp file and renamed
+    over the old one, so a reader never sees a partial file and two writers
+    (threads share the pid) never write into the same temp file."""
+    rate = round_corpus.get("scan_units_per_s")
+    if not rate:
+        return
+    import tempfile
+    p = Path(state_dir) / CRASH_SCAN_RATE_FILE
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.")
+        with os.fdopen(fd, "w") as f:
+            json.dump({
+                "units_per_s": rate, "units": round_corpus.get("scan_units"),
+                "seconds": round_corpus.get("scan_seconds"),
+                "measured_at": time.time()}, f)
+        os.replace(tmp, p)
+        tmp = None
+    except OSError as e:
+        logger.debug("could not record the crash-scan rate: %s", e)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_target,
-                         image, cpu, seed, replay_rate=None,
+                         image, cpu, seed, scan_rate=None,
                          find_crashers_fn=None,
                          sanitizer_env: dict | None = None) -> dict | None:
     """Prepare a reproducible 75/25 tuning/held-out split of one snapshot.
@@ -331,6 +378,12 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
     replay timing; smoke is a sample of the filtered tuning set, not scanned
     here. ONLINE_GATE_FULL_SET no longer widens anything: no later check reads
     inputs outside the two selected sets.
+
+    Sizing: the tuning set holds what PHASE2_REPLAY_BUDGET_SECS of crash
+    scanning covers at ``scan_rate`` (inputs/s of the last round's whole-set
+    crash scans, _crash_scan_rate), or, with none yet, at the rate of a probe
+    scan here. The result's ``scan_units_per_s`` is this round's whole-set
+    scan rate, for the next round (_record_crash_scan_rate).
 
     Return None on an incomplete filter, a snapshot smaller than two inputs, or
     an empty surviving partition: a round without a real holdout cannot proceed.
@@ -376,13 +429,13 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
     frac = float(getattr(config, "ONLINE_SMOKE_FRACTION", 0.05))
     n_smoke = max(1, int(round(frac * len(tuning_partition))))
     budget = int(getattr(config, "PHASE2_REPLAY_BUDGET_SECS", 0))
-    # Rate probe, only while a time budget needs a rate and the replay gate has
-    # not measured one yet: the crash scan of a smoke-sized random sample of
-    # the tuning partition (the sample the old smoke filter scanned), timed.
+    # Rate probe, only while a time budget needs a rate and no earlier round's
+    # crash scans measured one: the crash scan of a smoke-sized random sample
+    # of the tuning partition (the sample the old smoke filter scanned), timed.
     # Its crash results are discarded -- they were taken in another batch, and
     # filtering only ever uses the whole-dir scans below.
     filter_rate, probe_secs = None, 0.0
-    if not replay_rate and budget > 0:
+    if not scan_rate and budget > 0:
         probe = stage("rate_probe", random.Random(seed + 1).sample(
             tuning_partition, min(len(tuning_partition), n_smoke)))
         r = scan(probe, "rate probe")
@@ -392,7 +445,7 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
         probe_secs = r.get("seconds") or 0.0
         filter_rate = (r["scanned"] / r["seconds"]) if r.get("seconds") else 0.0
 
-    rate = replay_rate or filter_rate or 0.0
+    rate = scan_rate or filter_rate or 0.0
     manual = int(getattr(config, "PHASE2_REPLAY_MAX_UNITS", 0))
     n_tune = len(tuning_partition)
     if budget > 0 and rate > 0:
@@ -415,6 +468,9 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
     g_scan = scan(gate_all, "gate")
     if g_scan is None:
         return None
+    # This round's whole-set scan rate: what the next round is sized by.
+    scan_units = int(t_scan.get("scanned") or 0) + int(g_scan.get("scanned") or 0)
+    whole_secs = float(t_scan.get("seconds") or 0.0) + float(g_scan.get("seconds") or 0.0)
     t_crash = sorted(set(t_scan["crashers"]) & {f.name for f in tuning_files})
     g_crash = sorted(set(g_scan["crashers"]) & {f.name for f in gate_files})
     # Timeouts are their own result: kept in the sets (as before), and saved
@@ -481,8 +537,12 @@ def prepare_round_corpus(*, mutations_dir, out_root, previous_best_bin, fuzz_tar
         "gate_count": len(gate_kept), "gate_overlap_with_tuning": gate_overlap,
         "smoke_count": len(smoke_files),
         "units_per_s": round(rate, 2),
-        "rate_source": ("gate" if replay_rate else
+        "rate_source": ("scan" if scan_rate else
                         "probe" if filter_rate is not None else "none"),
+        "scan_units": scan_units,
+        "scan_seconds": round(whole_secs, 3),
+        "scan_units_per_s": (round(scan_units / whole_secs, 3)
+                             if scan_units and whole_secs > 0 else None),
         "filter_units_per_s": round(filter_rate, 2) if filter_rate is not None else None,
         "probe_seconds": round(probe_secs, 2),
         "budget_secs": budget,
@@ -1852,9 +1912,11 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
                 seed=(config.BASE_SEED if ctx.fixed_mutations and getattr(
                     config, "ONLINE_FIXED_MUTATION_CORPUS", True)
                     else config.BASE_SEED + iter_n),
-                replay_rate=_gate_replay_rate(ctx.experiment_dir),
+                scan_rate=_crash_scan_rate(ctx.online_dir),
                 sanitizer_env=sanitizer_env)
             _info["ok"] = round_corpus is not None
+        if round_corpus is not None:
+            _record_crash_scan_rate(ctx.online_dir, round_corpus)
         if round_corpus is None:
             logger.warning("online round %d: crash filter failed; skipping round "
                            "(the agent would be blamed for crashes the previous "
@@ -3048,6 +3110,18 @@ def run_online(entry: dict, experiment_id: str, duration: int | None = None) -> 
         logger.error("online: entry %s has no fuzz_target", entry.get("cve"))
         return False
     image = str(entry.get("image") or "")
+
+    # A target whose build cannot run twice on one tree fails every optimized
+    # rebuild (radare2 ARVO 10222 lost a whole campaign that way). The prework
+    # double-rebuild check records that per image; refuse such a target here,
+    # before any setup, unless explicitly overridden. No record only warns.
+    from prework import rebuild_check
+    _rb_ok, _rb_msg = rebuild_check.campaign_gate(entry)
+    if not _rb_ok:
+        logger.error("online: refusing %s: %s", entry.get("cve"), _rb_msg)
+        return False
+    if _rb_msg:
+        logger.warning("online: %s", _rb_msg)
 
     experiment_dir = phase2_setup.get_experiment_dir(experiment_id, entry)
     # A reused experiment id must fail HERE, before setup: every launch sets

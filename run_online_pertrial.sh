@@ -183,6 +183,28 @@ if grep -q "FAIL . refresh token outlives the campaign" <<< "$PREFLIGHT"; then
   exit 4
 fi
 
+# The prework double-rebuild check (prework/rebuild_check.py): a target whose
+# build cannot run twice on one tree fails every optimized rebuild (radare2 ARVO
+# 10222 lost a whole campaign). run_online refuses it as well, but only after
+# this script has backgrounded the run and printed "launching" -- so refuse it
+# here, in the foreground. ALLOW_UNREPEATABLE_REBUILD=1 overrides a recorded
+# failure (nothing overrides the other refusals). The gate's exit code is relayed.
+python3 -m prework.rebuild_check gate --project "$PROJ" ${LOCAL_ID:+--local-id "$LOCAL_ID"}
+gate_rc=$?
+case "$gate_rc" in
+  0) ;;
+  6) echo "ABORT: ${PROJ} failed the prework double-rebuild check (see above)" >&2
+     exit 6 ;;
+  7) echo "ABORT: a prework rebuild-check build is running (docker label bench.rebuild-check); its builds would share cores with the trials -- wait for it" >&2
+     exit 7 ;;
+  8) echo "ABORT: prework/rebuild_check_results.json cannot be read (see above); restore it from its .bak, fix it, or move it aside" >&2
+     exit 8 ;;
+  9) echo "ABORT: the manifest cannot be read (see above)" >&2
+     exit 9 ;;
+  *) echo "ABORT: the rebuild-check gate itself failed (exit ${gate_rc}; see above)" >&2
+     exit 10 ;;
+esac
+
 echo "launching ${PROJ}: ${TRIALS}+${TRIALS} trials on ${TRIAL_CORES}, "\
 "${TRIALS} optimizers on ${OPT_CORES}, -O level '$( case "$FB_KIND" in fuzzbench) echo 'fuzzbench (-O1 bug / -O3 coverage)';; upstream) echo 'upstream (OSS-Fuzz compile)';; *) echo "${BUILD_OPT_LEVEL:-default}";; esac)', exp=${exp}"
 

@@ -267,43 +267,55 @@ def parse_frame_line(line: str):
     return ip, sym or "[unknown]", symoff, dso, dsoff
 
 
-def iter_samples(lines):
-    """Yield (period, [frame lines leaf-first]) per perf-script sample."""
-    period = None
+def _iter_samples_comm(lines):
+    """Yield (comm, period, [frame lines leaf-first]) per perf-script sample."""
+    comm, period = None, None
     frames: list[str] = []
     for line in lines:
         if not line.strip():
             if period is not None:
-                yield period, frames
-            period, frames = None, []
+                yield comm, period, frames
+            comm, period, frames = None, None, []
             continue
         if line[0] in " \t":
             if period is not None:
                 frames.append(line)
             continue
         if period is not None:
-            yield period, frames
+            yield comm, period, frames
         m = _HEADER_RE.match(line.rstrip("\n"))
         if not m:
-            period, frames = None, []
+            comm, period, frames = None, None, []
             continue
-        period = int(m.group(3))
+        comm, period = m.group(1).strip(), int(m.group(3))
         frames = []
         if m.group(4).strip():          # no call chain: the ip is inline
             frames.append(m.group(4))
     if period is not None:
+        yield comm, period, frames
+
+
+def iter_samples(lines):
+    """Yield (period, [frame lines leaf-first]) per perf-script sample."""
+    for _comm, period, frames in _iter_samples_comm(lines):
         yield period, frames
 
 
-def iter_ip_samples(lines):
-    """Yield (period, ip frame text) per line of ``perf script -G`` output."""
+def _iter_ip_samples_comm(lines):
+    """Yield (comm, period, ip frame text) per line of ``perf script -G``."""
     for line in lines:
         if not line.strip():
             continue
         m = _HEADER_RE.match(line.rstrip("\n"))
         if not m:
             raise HotspotError(f"unparseable sample-IP line: {line[:200]!r}")
-        yield int(m.group(3)), m.group(4)
+        yield m.group(1).strip(), int(m.group(3)), m.group(4)
+
+
+def iter_ip_samples(lines):
+    """Yield (period, ip frame text) per line of ``perf script -G`` output."""
+    for _comm, period, frame in _iter_ip_samples_comm(lines):
+        yield period, frame
 
 
 def _is_alloc_name(name: str) -> bool:
@@ -394,10 +406,16 @@ def _chain(flines, frames: _Frames) -> list[int]:
     return out
 
 
-def read_chains(lines, frames: _Frames, ip_lines=None, stats: dict | None = None):
+def read_chains(lines, frames: _Frames, ip_lines=None, stats: dict | None = None,
+                keep_comm: str | None = None):
     """{chain (tuple of fids, leaf first, consecutive repeats collapsed):
     [samples, period]}, plus totals. Collapsing A,A,A->A changes neither the
     nearest-target walk nor the once-per-sample inclusive count.
+
+    ``keep_comm``: use only the samples of processes of that name (the target,
+    when afl-timer drove the replay); the others are counted in
+    ``stats["samples_read"]`` only, so the whole dump can still be checked
+    against perf report's count.
 
     ``ip_lines`` (``perf script -G`` output of the same perf.data, same sample
     order) supplies each sample's own IP. When the chain's first entry is not
@@ -411,22 +429,27 @@ def read_chains(lines, frames: _Frames, ip_lines=None, stats: dict | None = None
     n = 0
     total_period = 0
     fixed_n = fixed_p = 0
-    ip_iter = iter_ip_samples(ip_lines) if ip_lines is not None else None
-    for period, flines in iter_samples(lines):
+    n_read = 0
+    ip_iter = _iter_ip_samples_comm(ip_lines) if ip_lines is not None else None
+    for comm, period, flines in _iter_samples_comm(lines):
+        n_read += 1
+        if ip_iter is not None:
+            try:
+                _ip_comm, ip_period, ip_frame = next(ip_iter)
+            except StopIteration:
+                raise HotspotError(
+                    f"sample-IP dump ended after {n_read - 1} samples; the call-chain "
+                    "dump has more (truncated perf script output)") from None
+            if ip_period != period:
+                raise HotspotError(
+                    f"sample {n_read}: call-chain and sample-IP dumps disagree (period "
+                    f"{period} vs {ip_period}); they are not the same sample stream")
+        if keep_comm is not None and comm != keep_comm:
+            continue
         n += 1
         total_period += period
         out = _chain(flines, frames)
         if ip_iter is not None:
-            try:
-                ip_period, ip_frame = next(ip_iter)
-            except StopIteration:
-                raise HotspotError(
-                    f"sample-IP dump ended after {n - 1} samples; the call-chain "
-                    "dump has more (truncated perf script output)") from None
-            if ip_period != period:
-                raise HotspotError(
-                    f"sample {n}: call-chain and sample-IP dumps disagree (period "
-                    f"{period} vs {ip_period}); they are not the same sample stream")
             ipfid = frames.fid_for_line(ip_frame) if ip_frame.strip() else None
             if ipfid is not None and (not out or out[0] != ipfid):
                 if len(out) > 1 and out[1] == ipfid:
@@ -447,10 +470,11 @@ def read_chains(lines, frames: _Frames, ip_lines=None, stats: dict | None = None
         if extra:
             raise HotspotError(
                 f"sample-IP dump has {extra} more samples than the call-chain dump "
-                f"({n}); truncated perf script output")
+                f"({n_read}); truncated perf script output")
         stats["ip_leaf_fixed_samples"] = fixed_n
         stats["ip_leaf_fixed_pct"] = (round(100.0 * fixed_p / total_period, 2)
                                       if total_period else 0.0)
+    stats["samples_read"] = n_read
     return chains, n, total_period
 
 
@@ -830,7 +854,8 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
                         ip_script: str | Path | None = None,
                         source_tree: str | Path | None = None,
                         host_out_dir: str | Path | None = None,
-                        expected_samples: int | None = None) -> dict:
+                        expected_samples: int | None = None,
+                        keep_comm: str | None = None) -> dict:
     """Build hotspots.json + hotspots.txt in ``out_dir``; return the JSON dict.
 
     ``perf_script``: ``perf script -F comm,pid,period,ip,sym,symoff,dso,dsoff``
@@ -841,7 +866,9 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
     ``source_tree``: host path of the agent's editable tree; without it only the
     ``source_root`` prefix maps and the ``editable`` flag is unknown.
     ``expected_samples``: perf report's sample count, cross-checked against the
-    dump. Raises HotspotError.
+    whole dump. ``keep_comm``: build the table from that process name's samples
+    only (read_chains); the rest are reported as ``other_comm_samples``.
+    Raises HotspotError.
     """
     t0 = time.monotonic()
     timings = timings if timings is not None else {}
@@ -875,17 +902,22 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
         with _open_text(perf_script) as f:
             if ip_script is not None:
                 with _open_text(ip_script) as g:
-                    chains, n_samples, total_period = read_chains(f, frames, g, timings)
+                    chains, n_samples, total_period = read_chains(
+                        f, frames, g, timings, keep_comm=keep_comm)
             else:
-                chains, n_samples, total_period = read_chains(f, frames, None, timings)
+                chains, n_samples, total_period = read_chains(
+                    f, frames, None, timings, keep_comm=keep_comm)
     except (OSError, EOFError, gzip.BadGzipFile) as e:
         raise HotspotError(f"cannot read the perf script dump: {e}") from e
     timings["parse_s"] = round(time.monotonic() - t0, 2)
+    n_read = timings.get("samples_read", n_samples)
     if n_samples == 0:
-        raise HotspotError(f"no samples in {perf_script}")
-    if expected_samples is not None and n_samples != expected_samples:
+        raise HotspotError(f"no samples in {perf_script}"
+                           + (f" from processes named {keep_comm!r} ({n_read} from "
+                              "others)" if keep_comm is not None else ""))
+    if expected_samples is not None and n_read != expected_samples:
         raise HotspotError(
-            f"perf script printed {n_samples} samples but perf report counts "
+            f"perf script printed {n_read} samples but perf report counts "
             f"{expected_samples}: the dump is truncated or incomplete")
 
     # Resolve each unique build-DSO function once (plus the harness entry points).
@@ -1028,6 +1060,8 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
         "totals": {
             "samples": n_samples,
             "period": total_period,
+            # Samples of other processes, left out by keep_comm (0 without it).
+            "other_comm_samples": n_read - n_samples,
             "build_dso_samples": build_dso_samples,
             "target_attributed": {"samples": attributed_samples,
                                   "period": attributed_period,

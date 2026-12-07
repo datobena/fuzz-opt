@@ -22,3 +22,15 @@ def launcher_cleanup_calls(request, monkeypatch):
     monkeypatch.setattr(session, "install_launcher_cleanup",
                         lambda experiment_id="": calls.append(experiment_id))
     return calls
+
+
+@pytest.fixture(autouse=True)
+def isolated_rebuild_check_results(tmp_path_factory, monkeypatch):
+    """Every test reads and writes its own (initially absent) double-rebuild
+    record file, never the repo's prework/rebuild_check_results.json: a real
+    prework run's records would otherwise change what bootstrap_server,
+    run_online and preflight report under test."""
+    from prework import rebuild_check
+    path = tmp_path_factory.mktemp("rebuild_check") / "results.json"
+    monkeypatch.setenv(rebuild_check.RESULTS_ENV, str(path))
+    return path

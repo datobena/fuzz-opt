@@ -107,6 +107,105 @@ def test_replay_profile_command_perf_records_a_readonly_replay_loop(tmp_path):
     assert "> /artifacts/perf_script.status" in script
 
 
+def _timer_cmd(tmp_path, **kw):
+    profile = _load_module("replay_fuzzer_profile")
+    args = dict(out_dir=tmp_path / "out", corpus_dir=tmp_path / "fixed",
+                artifact_dir=tmp_path / "artifacts",
+                fuzz_target="libxml2_xml_read_memory_fuzzer", min_sample_seconds=120,
+                seed=1337, cpu=3, memory="4g", shm_size="2g",
+                afl_timer=tmp_path / "afl-timer", exec_timeout_ms=1000,
+                target_args=["2147483647"])
+    args.update(kw)
+    return profile, profile.build_replay_profile_docker_command(**args)
+
+
+def test_timer_mode_profiles_only_the_window_afl_timer_opens(tmp_path):
+    """With the harness's afl-timer the replay is the gate's: perf starts with
+    its events off and afl-timer turns them on (and off) over the control
+    fifos, after its unprofiled pass."""
+    profile, cmd = _timer_cmd(tmp_path)
+    joined = " ".join(str(p) for p in cmd)
+    assert f"{tmp_path / 'afl-timer'}:/afl-timer:ro" in joined
+    script = cmd[-1]
+    assert "mkfifo /tmp/perf.ctl /tmp/perf.ack; " in script
+    assert ('record -D -1 --control fifo:/tmp/perf.ctl,/tmp/perf.ack '
+            '-g --call-graph "$CG" -F 997') in script
+    # The timer: the trials' -t and harness argument, at least one profiled
+    # pass and then until the sample floor, perf's fifos, the target at /out.
+    assert ("/afl-timer -i /corpus -t 1000 -k 1 -S 120 -P /tmp/perf.ctl,/tmp/perf.ack "
+            "-o /tmp/timer.tsv -b /out/libxml2_xml_read_memory_fuzzer -- 2147483647; ") in script
+    assert "gzip -1 -c /tmp/timer.tsv > /artifacts/timer.tsv.gz" in script
+    # No afl-showmap loop, and the LBR/FP call-graph choice is unchanged.
+    assert "afl-showmap" not in script and "while [" not in script
+    assert "CG=fp" in script and "--call-graph lbr" in script
+    # Every report is cut to the target's processes (comm = 15 bytes).
+    flt = "report --comms libxml2_xml_rea --percentage relative --stdio"
+    assert script.count(flt) == 4
+
+
+def test_timer_mode_without_target_args_ends_at_the_separator(tmp_path):
+    _, cmd = _timer_cmd(tmp_path, fuzz_target="t", target_args=())
+    assert "-b /out/t -- ; " in cmd[-1]
+
+
+def test_target_comm_is_the_kernels_15_byte_name():
+    profile = _load_module("replay_fuzzer_profile")
+    assert profile.target_comm("libxml2_xml_read_memory_fuzzer") == "libxml2_xml_rea"
+    assert profile.target_comm("x509") == "x509"
+
+
+def test_timer_summary_reads_the_pass_lines(tmp_path):
+    import gzip
+    profile = _load_module("replay_fuzzer_profile")
+    path = tmp_path / "timer.tsv.gz"
+    with gzip.open(path, "wt") as f:
+        f.write("[*] Spinning up the fork server...\n\nM\tprofiler\t1\n"
+                "P\t0\t0\t98\t1\t1\t0\t1000000000\t1100000000\t0\t1\n"
+                "P\t1\t0\t980\t0\t0\t20\t15000000000\t15100000000\t1\t10\n"
+                "E\t100\n")
+    t = profile.timer_summary(path)
+    assert t == {"inputs": 100, "unprofiled_pass_s": 1.0, "skipped_inputs": 2,
+                 "profiled_passes": 10, "profiled_pass_s": 1.5,
+                 "profiled_crash_runs": 0, "profiled_timeout_runs": 0, "slowdown": 1.5}
+    assert profile.timer_summary(tmp_path / "missing.gz") is None
+
+
+def test_run_replay_profile_in_timer_mode_keeps_only_the_targets_samples(
+        tmp_path, monkeypatch):
+    profile = _load_module("replay_fuzzer_profile")
+    corpus = tmp_path / "fixed"
+    corpus.mkdir()
+    (corpus / "u0").write_text("a")
+    artifact_dir = tmp_path / "artifacts"
+    seen = {}
+
+    def fake_run(cmd, *, timeout=None):
+        seen["cmd"] = cmd
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        (artifact_dir / "perf.data").write_bytes(b"PERF")
+        (artifact_dir / "flat.txt").write_text("    13.00%  t  t  [.] f\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def fake_hotspots(**kw):
+        seen["hot"] = kw
+        return _fake_hotspots()
+
+    monkeypatch.setattr(profile, "_run", fake_run)
+    _no_target_libs(profile, monkeypatch)
+    monkeypatch.setattr(profile, "build_hotspots", fake_hotspots)
+    args = types.SimpleNamespace(
+        out_dir=tmp_path / "out", corpus_dir=corpus, artifact_dir=artifact_dir,
+        fuzz_target="t", min_sample_seconds=60, loop_timeout=1800, seed=1337, cpu=3,
+        memory="4g", shm_size="2g", afl_timer=str(tmp_path / "afl-timer"),
+        exec_timeout_ms=1000, target_arg=["2147483647"])
+    assert profile.run_replay_profile(args) == 0
+    assert "-- 2147483647; " in seen["cmd"][-1]
+    assert seen["hot"]["keep_comm"] == "t"
+    md = json.loads((artifact_dir / "metadata.json").read_text())
+    assert md["replay_runner"] == "afl-timer"
+    assert md["timer"] is None                  # the fake container wrote no record
+
+
 def test_replay_profile_command_resolves_relative_paths_to_absolute():
     profile = _load_module("replay_fuzzer_profile")
     cmd = profile.build_replay_profile_docker_command(

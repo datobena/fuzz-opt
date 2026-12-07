@@ -1661,6 +1661,23 @@ def run_baseline_profile(*, replay_profile, out_dir, corpus_dir, profile_dir,
         cmd += ["--sanitizer", env["PHASE2_SANITIZER"]]
     if env.get("PHASE2_FUZZING_LANGUAGE"):
         cmd += ["--language", env["PHASE2_FUZZING_LANGUAGE"]]
+    # The profile replays through afl-timer, as the gate does: the target's own
+    # work under perf, not afl-showmap's per-input map processing. Built in the
+    # target's image (the profiler runs in its own), so a missing or mismatched
+    # timer fails the profile here, loudly, rather than profiling something else.
+    image = (proc_env if proc_env is not None else os.environ).get(
+        "FUZZ_SOURCE_FOLDS_RUNNER_IMAGE")
+    if image:
+        from lib import afl_timer
+        try:
+            timer = afl_timer.ensure_timer(image, cpu=int(cpu))
+            afl_timer.check_timer_matches(timer, [out_dir])
+        except afl_timer.TimerBuildError as e:
+            return False, "profile", f"afl-timer unavailable for the profile: {e}"
+        cmd += ["--afl-timer", timer.path,
+                "--exec-timeout-ms", str(afl_timer.exec_timeout_ms())]
+        for arg in afl_timer.target_args(image):
+            cmd += ["--target-arg", arg]
     rp = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                         env=proc_env if proc_env is not None else dict(os.environ),
                         timeout=int(min_sample_seconds) + 1800)
@@ -1808,7 +1825,7 @@ def run_replay_speedup(
     """Headline throughput metric: deterministic corpus-replay speedup.
 
     ``sanitizer_env`` (upstream targets: the trials' run-time sanitizer
-    options) is what the afl-showmap replay exports; None -> the default set.
+    options) is what the afl-timer replay exports; None -> the default set.
 
     ``corpus_dir`` replaces the fixed corpus as the replayed set (online rounds
     pass their crash-filtered held-out partition). ``cap=False`` replays it whole
@@ -1829,13 +1846,13 @@ def run_replay_speedup(
     if measure_fn is not None:
         measure = measure_fn
     elif image:
-        # AFL++ build -> afl-showmap in the pinned prework image. The skill's
+        # AFL++ build -> afl-timer in the pinned prework image. The skill's
         # replay_timing.py is libFuzzer-era and cannot run these binaries at all
         # (see lib/afl_replay), and it is the AGENT's measurement contract that
-        # matters here: the broker times folds with afl-showmap, so scoring them
+        # matters here: the broker times folds with afl-timer, so scoring them
         # with a different replay would judge the agent on a metric it never saw.
-        # This path times the two builds as interleaved pairs (below) rather than
-        # one after the other, so machine drift cancels within each pair.
+        # This path times the two builds in one run, their passes alternating
+        # (below), rather than one after the other, so machine drift hits both.
         afl_path = True
     else:
         # No prework image named -> legacy libFuzzer path. Loaded OUTSIDE the
@@ -1893,10 +1910,18 @@ def run_replay_speedup(
             ),
         )
         if afl_path:
-            # afl-showmap path: time baseline and optimized SIDE BY SIDE as
-            # interleaved pairs, and take the median of the per-pair ratios. Both
-            # builds replay the identical frozen snapshot each pair, so the ratio
-            # is valid even on a capped snapshot -- no rate-normalisation needed.
+            # afl-timer path: ONE run times baseline and optimized SIDE BY SIDE,
+            # whole passes alternating (and which build goes first), each pass
+            # on a fresh fork server and in its own shuffled input order (the
+            # same for both builds; order_seed records the base seed). The
+            # speedup is baseline cost / optimized cost, each the sum of
+            # per-input means over the inputs neither
+            # build crashed on, a timed-out run counted at the exec timeout
+            # (lib/afl_replay.analyze_timer_run), so a fold that makes held-out
+            # inputs hang pays for them here; the per-pass ratios are kept as
+            # pair_ratios. Both builds replay the identical frozen snapshot, so
+            # the ratio is valid even on a capped snapshot -- no
+            # rate-normalisation needed.
             from lib import afl_replay
             pair = afl_replay.measure_pair_interleaved(
                 baseline_out_dir=str(baseline_bin_dir),
@@ -1914,14 +1939,15 @@ def run_replay_speedup(
                                 baseline.get("median_time_s"))
             partial = bool(baseline.get("partial") or optimized.get("partial")
                            or snapshot_capped)
-            speedup = (round(statistics.median(pair_ratios), 4)
-                       if pair_ratios else None)
+            speedup = (round(pair["speedup"], 4)
+                       if pair.get("speedup") else None)
             return {
                 "replay_speedup": speedup,
                 "partial": partial,
                 "baseline": baseline,
                 "optimized": optimized,
                 "pair_ratios": pair_ratios,
+                "order_seed": pair.get("order_seed"),
                 "corpus_file_count": snapshot_count,
                 "corpus_source": ("given" if corpus_dir is not None
                                   else "fixed" if source_corpus == fixed else "merged"),

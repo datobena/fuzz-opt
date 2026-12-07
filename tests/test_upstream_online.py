@@ -340,6 +340,9 @@ def _preflight_stubs(monkeypatch, exp, entry=UP2):
                         lambda e: "bench-upstream/libssh")
     monkeypatch.setattr(preflight_online.subprocess, "run",
                         lambda cmd, **k: subprocess.CompletedProcess(cmd, 0))
+    # Independent of the repo's rebuild-check record file.
+    monkeypatch.setattr(preflight_online.rebuild_check, "campaign_gate",
+                        lambda e: (True, ""))
 
 
 def test_preflight_extract_fails_when_the_baseline_build_fails(monkeypatch, tmp_path):
@@ -354,7 +357,8 @@ def test_preflight_extract_fails_when_the_baseline_build_fails(monkeypatch, tmp_
     assert ex["ok"] is False
     assert ex["reason"] == "extract failed or baseline build failed; see log"
     # The run stops at extract.
-    assert list(res["stages"]) == ["image", "extract"] and reached == []
+    # (rebuild_check: the prework double-rebuild record, here none -> a note)
+    assert list(res["stages"]) == ["image", "rebuild_check", "extract"] and reached == []
     assert res["ok"] is False
     assert json.loads((exp.parent / "preflight_libssh_970002.json").read_text()
                       )["stages"]["extract"]["ok"] is False
@@ -429,7 +433,7 @@ def test_preflight_baseline_from_lacking_the_harness_fails_extract(monkeypatch, 
     ex = res["stages"]["extract"]
     assert ex["ok"] is False and ex["reused_from"] == str(src)
     assert ex["reason"] == f"reused baseline lacks {UP2['fuzz_target']}"
-    assert list(res["stages"]) == ["image", "extract"]
+    assert list(res["stages"]) == ["image", "rebuild_check", "extract"]
 
 
 def test_preflight_baseline_from_missing_dir_or_self(monkeypatch, tmp_path):

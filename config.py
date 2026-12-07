@@ -123,6 +123,11 @@ PHASE2_MUTATION_SKIP_SIZING = os.environ.get("PHASE2_MUTATION_SKIP_SIZING", "1")
 # immune to the coverage-gradient divergence that makes live exec/s misleading.
 PHASE2_REPLAY_REPEATS = 3
 
+# Host cache of afl-timer binaries (tools/afl_timer), one per target image ID,
+# built on first use inside that image (lib/afl_timer.py).
+AFL_TIMER_CACHE_DIR = os.environ.get(
+    "AFL_TIMER_CACHE_DIR", os.path.join(BENCHMARK_DIR, ".cache", "afl_timer"))
+
 # Restart the baseline arm's trials on this cadence, resuming from their own
 # queue (AFL_AUTORESUME). 0 = never restart, the historical behaviour.
 #
@@ -352,11 +357,12 @@ ONLINE_ENABLED = os.environ.get("ONLINE_ENABLED", "0") == "1"
 # itself can take up to PHASE2_OPTIMIZER_TIMEOUT_SECS, so this is a floor).
 ONLINE_SWAP_INTERVAL_SECS = int(os.environ.get("ONLINE_SWAP_INTERVAL_SECS", "3600"))
 # Do not START a new optimizer round when fewer than this many seconds remain in
-# the fuzzing budget (default 1h). A round begun that late would finish after the
+# the fuzzing budget (default 2h). A round begun that late would finish after the
 # trials terminate, so its binary could never be hot-swapped in -- it would only
 # spend agent/API cost and stretch the wind-down. In-flight rounds are also capped
 # to the budget end (phase2_setup.optimize_and_build(deadline=...)). 0 disables.
-ONLINE_ROUND_MIN_LEAD_SECS = int(os.environ.get("ONLINE_ROUND_MIN_LEAD_SECS", "3600"))
+# 2h per RUN_AUDIT_20261118 §2b: late rounds rarely pay off (FuzzBench: blocks 54 rounds/36.7 core-h, 10/11 deadline-cut).
+ONLINE_ROUND_MIN_LEAD_SECS = int(os.environ.get("ONLINE_ROUND_MIN_LEAD_SECS", "7200"))
 # Stop attempting new rounds after this many consecutive rounds produce no accepted
 # fold; fuzzing continues to the end of the budget regardless.
 # 0 (the default) never stops early -- rounds run until the trials terminate. A

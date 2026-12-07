@@ -714,11 +714,11 @@ def test_round_corpus_filters_tuning_and_gate_each_whole_and_never_mixed(tmp_pat
     assert Path(r["tuning_all"]).is_dir() and Path(r["gate_all"]).is_dir()
 
 
-def test_round_corpus_with_a_known_gate_rate_runs_no_probe(tmp_path, monkeypatch):
+def test_round_corpus_with_a_known_scan_rate_runs_no_probe(tmp_path, monkeypatch):
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 4)
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
     dirs = []
-    r = _round(tmp_path, 100, replay_rate=5.0, dirs=dirs)
+    r = _round(tmp_path, 100, scan_rate=5.0, dirs=dirs)
     assert dirs == ["tuning_all", "gate_all"]
     assert r["probe_seconds"] == 0 and r["filter_units_per_s"] is None
 
@@ -837,13 +837,144 @@ def test_round_corpus_refuses_a_filter_that_did_not_run(tmp_path):
         fuzz_target="t", image="i", cpu=1, seed=7, find_crashers_fn=broken) is None
 
 
-def test_round_corpus_sizes_by_the_gate_rate_when_known(tmp_path, monkeypatch):
-    # The filter pass runs ~2x faster than a timing pass, so the gate's own
-    # measured rate wins: 5 inputs/s x 4s budget = 20, not the filter's 40.
+def test_round_corpus_sizes_by_the_last_rounds_scan_rate_when_known(tmp_path, monkeypatch):
+    # The last round's whole-set crash scans ran at 5 inputs/s: 5 x 4s budget
+    # = 20, not the probe's 40 (no probe runs).
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 4)
     monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
-    r = _round(tmp_path, 100, replay_rate=5.0)
-    assert r["tuning_count"] == 20 and r["rate_source"] == "gate"
+    r = _round(tmp_path, 100, scan_rate=5.0)
+    assert r["tuning_count"] == 20 and r["rate_source"] == "scan"
+    # This round's own whole-set scans (tuning_all + gate_all at the fake's
+    # 10 inputs/s), for the next round.
+    assert r["scan_units"] == 20 + 7 and r["scan_units_per_s"] == pytest.approx(10.0)
+
+
+def test_round_sets_are_sized_from_the_crash_scan_rate_not_the_gate_rate(tmp_path, monkeypatch):
+    """The 180 s budget bounds the afl-showmap crash scans and smoke runs over
+    the round's sets. The gate's afl-timer rate (replay_rate.json) is up to
+    ~2.5x faster than those scans, so it must not size the sets: round 2 is
+    sized from round 1's recorded scan rate."""
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 3)
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
+    exp = tmp_path / "exp"
+    exp.mkdir()
+    # A fast gate rate on record: ignored.
+    phase2_setup._record_replay_rate(exp, 1000, 1.0)
+    assert phase3_online._crash_scan_rate(exp) is None
+    r1 = _round(tmp_path, 100, rate=4.0, out="r1",
+                scan_rate=phase3_online._crash_scan_rate(exp))
+    assert r1["rate_source"] == "probe" and r1["tuning_count"] == 12   # 4/s x 3s
+    phase3_online._record_crash_scan_rate(exp, r1)
+    assert phase3_online._crash_scan_rate(exp) == pytest.approx(4.0)
+    r2 = _round(tmp_path, 100, rate=4.0, out="r2",
+                scan_rate=phase3_online._crash_scan_rate(exp))
+    assert r2["rate_source"] == "scan" and r2["tuning_count"] == 12
+
+
+def test_each_trial_reads_only_its_own_crash_scan_rate(tmp_path):
+    """Trials scan at different speeds, so each optimizer remembers its own
+    rate in its own online dir; one trial's record never changes another's."""
+    t2, t3 = tmp_path / "trial_02", tmp_path / "trial_03"
+    t2.mkdir()
+    t3.mkdir()
+    phase3_online._record_crash_scan_rate(t2, {"scan_units_per_s": 40.0})
+    phase3_online._record_crash_scan_rate(t3, {"scan_units_per_s": 7.0})
+    assert phase3_online._crash_scan_rate(t2) == pytest.approx(40.0)
+    assert phase3_online._crash_scan_rate(t3) == pytest.approx(7.0)
+    # trial_03's next round records a new rate: trial_02's is untouched.
+    phase3_online._record_crash_scan_rate(t3, {"scan_units_per_s": 9.0})
+    assert phase3_online._crash_scan_rate(t2) == pytest.approx(40.0)
+    assert phase3_online._crash_scan_rate(t3) == pytest.approx(9.0)
+
+
+def test_round_reads_and_records_the_scan_rate_in_its_own_trial_dir(monkeypatch, tmp_path):
+    """run_round sizes from ctx.online_dir's rate, never the experiment dir's
+    (shared by every per-trial optimizer) or another trial's. A trial with no
+    rate of its own yet passes scan_rate=None, so prepare_round_corpus probes;
+    either way the round's own scan rate is recorded in its own dir only."""
+    real_read = phase3_online._crash_scan_rate
+    ctx2 = _prebuild_failing_round(monkeypatch, tmp_path, "sanity")
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", real_read)
+    seen = []
+
+    def prepare(**k):
+        seen.append(k["scan_rate"])
+        return {**{n: 1 for n in ("harvested", "checked_count", "crashers_removed",
+                                  "tuning_count", "units_per_s", "budget_secs",
+                                  "smoke_count")},
+                "tuning": "t", "smoke": "s", "checked": "c", "gate": "g",
+                "scan_units_per_s": 11.0}
+    monkeypatch.setattr(phase3_online, "prepare_round_corpus", prepare)
+    exp = Path(ctx2.experiment_dir)
+    # A rate in the experiment dir (an older campaign's shared file) and
+    # trial_03's own rate: trial_02 must read neither.
+    phase3_online._record_crash_scan_rate(exp, {"scan_units_per_s": 500.0})
+    t3 = tmp_path / "trial_03"
+    t3.mkdir()
+    phase3_online._record_crash_scan_rate(t3, {"scan_units_per_s": 3.0})
+
+    phase3_online.run_round(ctx2, phase3_online.OnlineState(), 1)
+    assert seen == [None]                     # fresh trial: the probe path
+    assert phase3_online._crash_scan_rate(ctx2.online_dir) == pytest.approx(11.0)
+    phase3_online.run_round(ctx2, phase3_online.OnlineState(), 2)
+    assert seen == [None, pytest.approx(11.0)]    # its own last round's rate
+
+    ctx3 = _prebuild_round_ctx(tmp_path)
+    ctx3.online_dir, ctx3.ledger_path = str(t3), str(t3 / "ledger.json")
+    ctx3.trial.trial_id = 3
+    phase3_online.run_round(ctx3, phase3_online.OnlineState(), 1)
+    assert seen[-1] == pytest.approx(3.0)
+    # Nothing was written to, or read from, the shared experiment-dir file.
+    assert phase3_online._crash_scan_rate(exp) == pytest.approx(500.0)
+
+
+def test_round_corpus_probes_for_a_fresh_trial_with_no_rate_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_BUDGET_SECS", 3)
+    monkeypatch.setattr(phase3_online.config, "PHASE2_REPLAY_MAX_UNITS", 0)
+    fresh = tmp_path / "trial_05"
+    fresh.mkdir()
+    dirs = []
+    r = _round(tmp_path, 100, rate=4.0, dirs=dirs,
+               scan_rate=phase3_online._crash_scan_rate(fresh))
+    assert r["rate_source"] == "probe" and dirs[0] == "rate_probe"
+
+
+def test_concurrent_crash_scan_rate_writes_always_leave_valid_json(tmp_path):
+    """Per-trial optimizer threads share one pid, so a pid-named temp file let
+    two writers interleave into one file. With a unique temp per write, every
+    read sees one whole record and no temp file is left behind."""
+    d = tmp_path / "trial_01"
+    d.mkdir()
+    phase3_online._record_crash_scan_rate(d, {"scan_units_per_s": 1.0})
+    rates = {1.0} | {float(10 * w + i + 2) for w in range(8) for i in range(200)}
+    stop = threading.Event()
+    bad = []
+
+    def write(w):
+        for i in range(200):
+            phase3_online._record_crash_scan_rate(
+                d, {"scan_units_per_s": float(10 * w + i + 2),
+                    "scan_units": "x" * (w * 500)})   # uneven sizes
+
+    def read():
+        while not stop.is_set():
+            r = phase3_online._crash_scan_rate(d)
+            if r not in rates:
+                bad.append(r)
+
+    readers = [threading.Thread(target=read) for _ in range(2)]
+    writers = [threading.Thread(target=write, args=(w,)) for w in range(8)]
+    for t in readers + writers:
+        t.start()
+    for t in writers:
+        t.join()
+    stop.set()
+    for t in readers:
+        t.join()
+    assert bad == []
+    final = json.loads((d / phase3_online.CRASH_SCAN_RATE_FILE).read_text())
+    assert final["units_per_s"] in rates
+    assert [p.name for p in d.iterdir()] == [phase3_online.CRASH_SCAN_RATE_FILE]
 
 
 def test_gate_sample_uses_same_fraction_of_heldout_partition(tmp_path, monkeypatch):
@@ -1258,7 +1389,7 @@ def test_prebuild_failure_ends_the_round_without_an_agent(monkeypatch, tmp_path,
               checked=str(tmp_path / "checked"), gate=str(tmp_path / "gate"))
     monkeypatch.setattr(phase3_online, "prepare_round_corpus", lambda **k: rc)
     monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
-    monkeypatch.setattr(phase3_online, "_gate_replay_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", lambda d: None)
     monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {"K": "v"})
     monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
     monkeypatch.setattr(phase3_online, "_carry_forward_agent_memory", lambda d, n: False)
@@ -1336,7 +1467,7 @@ def _prebuild_failing_round(monkeypatch, tmp_path, stage):
     rc.update(tuning="t", smoke="s", checked="c", gate="g")
     monkeypatch.setattr(phase3_online, "prepare_round_corpus", lambda **k: rc)
     monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
-    monkeypatch.setattr(phase3_online, "_gate_replay_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", lambda d: None)
     monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {"K": "v"})
     monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
     monkeypatch.setattr(phase3_online, "_carry_forward_agent_memory", lambda d, n: False)
@@ -1729,7 +1860,7 @@ def test_online_final_validation_uses_current_scope_and_gate_only(monkeypatch, t
               tuning_all_crashers=[], gate_all_crashers=list(saved))
     monkeypatch.setattr(phase3_online, 'prepare_round_corpus', lambda **kw: rc)
     monkeypatch.setattr(phase3_online, 'prework_image_for', lambda entry: 'img')
-    monkeypatch.setattr(phase3_online, '_gate_replay_rate', lambda directory: None)
+    monkeypatch.setattr(phase3_online, '_crash_scan_rate', lambda directory: None)
     def profile_env(**kwargs):
         assert kwargs['corpus_dir'] == 'tuning'
         return {'PROFILE_CORPUS': kwargs['corpus_dir']}
@@ -1996,7 +2127,7 @@ def _round_harness(monkeypatch, tmp_path, *, speed_ok, verdicts):
     monkeypatch.setattr(phase3_online.config, "ONLINE_FIXED_MUTATION_CORPUS", True)
     monkeypatch.setattr(phase3_online, "prepare_round_corpus", lambda **kw: rc)
     monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
-    monkeypatch.setattr(phase3_online, "_gate_replay_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", lambda d: None)
     monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {})
     monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
     monkeypatch.setattr(phase3_online, "_carry_forward_agent_memory", lambda *a: False)

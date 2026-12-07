@@ -52,13 +52,12 @@ def _load_profile():
 def test_default_context_keeps_todays_export_strings(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path)
     assert (ctx.sanitizer, ctx.language, ctx.sanitizer_env) == ("address", "c++", {})
-    replay = broker._replay_command(ctx)[-1]
-    # The export strings are unchanged; afl-showmap is now wrapped in an
-    # in-container timer (s=$(date ...)) between the exports and the command.
+    replay = broker._timer_command(ctx, [ctx.out_dir], 1, "/timer")[-1]
+    # The export strings are unchanged; afl-timer follows them directly.
     assert replay.startswith(
         "export AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 "
         "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 " + DEFAULT_EXPORTS
-        + "s=$(date +%s%N); /out/afl-showmap -C ")
+        + "exec /afl-timer -i /corpus ")
     scan = broker._crash_scan_command(ctx, ctx.out_dir, ctx.corpus_dir)[-1]
     assert ("AFL_PRINT_FILENAMES=1 " + DEFAULT_EXPORTS + "/out/afl-showmap -i /corpus") in scan
     assert _smoke_cmd(ctx, monkeypatch).startswith(
@@ -78,7 +77,7 @@ def test_sanitizer_env_reaches_every_command(tmp_path, monkeypatch):
     assert broker._sanitizer_exports(ctx) == "export " + CUSTOM_EXPORTS
     assert broker._sanitizer_exports(ctx, msan=False) == "export " + CUSTOM_EXPORTS
     cmds = {
-        "replay": broker._replay_command(ctx)[-1],
+        "replay": broker._timer_command(ctx, [ctx.out_dir], 1, "/timer")[-1],
         "scan": broker._crash_scan_command(ctx, ctx.out_dir, ctx.corpus_dir)[-1],
         "smoke": _smoke_cmd(ctx, monkeypatch),
     }
@@ -86,8 +85,8 @@ def test_sanitizer_env_reaches_every_command(tmp_path, monkeypatch):
         assert CUSTOM_EXPORTS in script, name
         assert script.count("ASAN_OPTIONS=") == 1, name
         assert config.REPLAY_ASAN_OPTIONS not in script, name
-    # The upstream gate also exports the target's map size, like FuzzBench's.
-    assert "AFL_DUMP_MAP_SIZE=1 /out/t" in cmds["replay"]
+    # The upstream crash scan also exports the target's map size, like
+    # FuzzBench's; the timer sizes maps itself.
     assert "AFL_DUMP_MAP_SIZE=1 /out/t" in cmds["scan"]
     report = broker._crash_report_command(ctx, ctx.out_dir, ctx.corpus_dir, ["a"])[-1]
     assert report.startswith("export ASAN_OPTIONS=a=1 UBSAN_OPTIONS=u=1 MSAN_OPTIONS=m=1; ")
@@ -265,16 +264,17 @@ def test_phase3_round_env_only_for_upstream(tmp_path):
 
 # (f) ------------------------------------------------------------------------
 def _measured_cmds(monkeypatch, tmp_path, **kw):
-    from lib import afl_replay
+    from afl_timer_fakes import timer_output
+    from lib import afl_replay, afl_timer
     seen = []
 
-    def fake_run(cmd, **k):
+    def fake_run(cmd, timeout, ctx=None):
         seen.append(cmd)
-        # Coverage report plus the in-container timing marker (stderr, like the
-        # real afl-showmap wrapper) so measure_binary returns rather than raises.
-        return types.SimpleNamespace(returncode=0, stdout="Captured 1 tuples",
-                                     stderr="__REPLAY_NS__ 1000000\n")
-    monkeypatch.setattr(afl_replay.subprocess, "run", fake_run)
+        # A complete timer run, so measure_binary returns rather than raises.
+        return 0, timer_output([[[1000]]])
+    monkeypatch.setattr(broker, "_run", fake_run)
+    monkeypatch.setattr(afl_timer, "ensure_timer", lambda image, cpu=None: afl_timer.TimerBinary(
+        path="/timer", version="", image_id="sha256:x"))
     (tmp_path / "c").mkdir(exist_ok=True)
     afl_replay.measure_binary(out_dir=tmp_path / "o", corpus_dir=tmp_path / "c",
                               fuzz_target="t", cpu=3, repeats=1, memory="4g",
@@ -295,9 +295,9 @@ def test_host_gate_and_crash_checks_default_byte_identical(monkeypatch, tmp_path
         ctx = BrokerContext(image=image, source_dir="", out_dir=str(tmp_path / "o"),
                             corpus_dir=str(tmp_path / "c"), fuzz_target="t", project="",
                             cpu=3)
-        assert _measured_cmds(monkeypatch, tmp_path, image=image) == broker._replay_command(ctx)
-        assert _measured_cmds(monkeypatch, tmp_path, image=image, sanitizer_env=None) == \
-            broker._replay_command(ctx)
+        timed = broker._timer_command(ctx, [ctx.out_dir], 1, "/timer")
+        assert _measured_cmds(monkeypatch, tmp_path, image=image) == timed
+        assert _measured_cmds(monkeypatch, tmp_path, image=image, sanitizer_env=None) == timed
         seen = []
         monkeypatch.setattr(broker, "scan_for_crashers",
                             lambda c, o, d: seen.append(broker._crash_scan_command(c, o, d)) or {})
@@ -355,7 +355,7 @@ def test_run_round_threads_the_kinds_set_into_host_checks(monkeypatch, tmp_path,
     monkeypatch.setattr(phase3_online, "prepare_round_corpus",
                         lambda **kw: calls.setdefault("prepare", kw) and rc)
     monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
-    monkeypatch.setattr(phase3_online, "_gate_replay_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", lambda d: None)
     monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {})
     monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
     monkeypatch.setattr(phase3_online, "_carry_forward_agent_memory", lambda *a: False)

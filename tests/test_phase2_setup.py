@@ -306,9 +306,10 @@ def test_run_replay_speedup_freezes_snapshot_and_compares(monkeypatch, tmp_path)
     assert sorted(p.name for p in snapshot.iterdir()) == ["deep_a", "deep_b"]
 
 
-def test_run_replay_speedup_afl_path_uses_interleaved_pairs(monkeypatch, tmp_path):
-    """With an image and no measure_fn, the gate times the two builds as
-    interleaved pairs and takes the median of the per-pair ratios."""
+def test_run_replay_speedup_afl_path_uses_one_timer_run(monkeypatch, tmp_path):
+    """With an image and no measure_fn, the gate times the two builds in one
+    afl-timer run; the speedup is its cost ratio (not the median of the
+    per-pass ratios, which are kept as pair_ratios)."""
     diff_dir = tmp_path / "diff"
     fixed = phase2_setup._phase2_fixed_corpus_dir(diff_dir)
     fixed.mkdir(parents=True)
@@ -322,7 +323,8 @@ def test_run_replay_speedup_afl_path_uses_interleaved_pairs(monkeypatch, tmp_pat
         seen.update(kw)
         base = {"median_time_s": 10.0, "executed_units": 1, "partial": False}
         opt = {"median_time_s": 4.0, "executed_units": 1, "partial": False}
-        return {"baseline": base, "optimized": opt, "pair_ratios": [2.4, 2.6]}
+        return {"baseline": base, "optimized": opt, "speedup": 2.5,
+                "pair_ratios": [2.4, 2.7], "order_seed": "0x00000000000004d2"}
 
     monkeypatch.setattr(afl_replay, "measure_pair_interleaved", fake_pair)
     r = phase2_setup.run_replay_speedup(
@@ -330,8 +332,9 @@ def test_run_replay_speedup_afl_path_uses_interleaved_pairs(monkeypatch, tmp_pat
         optimized_bin_dir=tmp_path / "o", fuzz_target="t",
         experiment_dir=tmp_path / "exp", profile_cpu=2, repeats=2,
         image="bench-aflpp/x-arvo-1")
-    assert r["replay_speedup"] == 2.5                 # median([2.4, 2.6])
-    assert r["pair_ratios"] == [2.4, 2.6]
+    assert r["replay_speedup"] == 2.5                 # 10.0 / 4.0, the cost ratio
+    assert r["pair_ratios"] == [2.4, 2.7]
+    assert r["order_seed"] == "0x00000000000004d2"    # the timer's input-order seed
     assert r["partial"] is False
     assert seen["baseline_out_dir"] == str(tmp_path / "b")
     assert seen["optimized_out_dir"] == str(tmp_path / "o")
@@ -1440,6 +1443,10 @@ def _fake_scripts_dir(tmp_path, monkeypatch):
     (sc / "build_corpus.py").write_text("# stub")
     (sc / "replay_fuzzer_profile.py").write_text("# stub")
     monkeypatch.setattr(phase2_setup.config, "PHASE2_SKILL_SCRIPTS_DIR", str(sc))
+    # The profile builds afl-timer in the runner image first; no docker here.
+    from lib import afl_timer
+    monkeypatch.setattr(afl_timer, "ensure_timer", lambda image, cpu=None: afl_timer.TimerBinary(
+        path=str(sc / "afl-timer"), version="", image_id="sha256:x"))
     return sc
 
 
@@ -1971,6 +1978,43 @@ def test_prebuild_live_mutations_skip_build_corpus_and_profile(monkeypatch, tmp_
     assert phase2_setup._prebuild_phase2_corpus_and_profile(env, "demo_fuzzer") is True
     assert not any("build_corpus.py" in c for c, _ in ran)
     assert [img for c, img in ran if "replay_fuzzer_profile.py" in c] == ["prework:img"]
+
+
+def _profile_cmd(monkeypatch, tmp_path, image, timer=None):
+    from lib import afl_timer
+    seen = []
+    monkeypatch.setattr(afl_timer, "ensure_timer", timer or (
+        lambda image, cpu=None: afl_timer.TimerBinary(
+            path="/cache/afl-timer", version="", image_id="sha256:x")))
+    monkeypatch.setattr(phase2_setup.subprocess, "run",
+                        lambda cmd, **kw: seen.append(cmd) or _proc(returncode=1, stderr="x"))
+    res = phase2_setup.run_baseline_profile(
+        replay_profile="r.py", out_dir=str(tmp_path), corpus_dir="c",
+        profile_dir=str(tmp_path), fuzz_target="t", min_sample_seconds=1, cpu=0,
+        env={}, proc_env={"FUZZ_SOURCE_FOLDS_RUNNER_IMAGE": image})
+    return (seen[0] if seen else None), res
+
+
+def test_profile_replays_through_the_runner_images_afl_timer(monkeypatch, tmp_path):
+    """The profiler gets the image's timer and the trials' -t; a FuzzBench
+    image also the trials' harness argument, an ARVO one none."""
+    cmd, _ = _profile_cmd(monkeypatch, tmp_path, "fb-aflpp/x")
+    i = cmd.index("--afl-timer")
+    assert cmd[i:i + 4] == ["--afl-timer", "/cache/afl-timer", "--exec-timeout-ms",
+                            str(int(phase2_setup.config.AFL_TIMEOUT_FLAG))]
+    assert cmd[cmd.index("--target-arg") + 1] == phase2_setup.config.FUZZBENCH_PERSISTENT_ARG
+    cmd, _ = _profile_cmd(monkeypatch, tmp_path, "bench-aflpp/x-arvo-1")
+    assert "--afl-timer" in cmd and "--target-arg" not in cmd
+
+
+def test_profile_without_a_timer_fails_loudly(monkeypatch, tmp_path):
+    from lib import afl_timer
+
+    def no_timer(image, cpu=None):
+        raise afl_timer.TimerBuildError("img carries no AFL++ source tree")
+    cmd, (ok, stage, why) = _profile_cmd(monkeypatch, tmp_path, "img", timer=no_timer)
+    assert cmd is None                                  # the profiler never ran
+    assert (ok, stage) == (False, "profile") and "no AFL++ source" in why
 
 
 @pytest.mark.parametrize("stderr,stage", [

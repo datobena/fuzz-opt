@@ -1,0 +1,116 @@
+{
+  "bench-aflpp/libredwg-arvo-31419::llvmfuzz": {
+    "builds": [
+      {
+        "binary": true,
+        "ccache": false,
+        "exit": 0,
+        "n": 1,
+        "ok": true,
+        "secs": 615.4,
+        "source": "check"
+      },
+      {
+        "binary": true,
+        "ccache": false,
+        "exit": 0,
+        "n": 2,
+        "ok": true,
+        "secs": 599.2,
+        "source": "check"
+      }
+    ],
+    "check_secs": 1218.0,
+    "checked_at": "2026-11-30T17:50:57",
+    "cpus": "40-59",
+    "cve": "arvo-31419",
+    "fuzz_target": "llvmfuzz",
+    "image": "bench-aflpp/libredwg-arvo-31419",
+    "image_id": "sha256:832f5da8d9c8f489ea88b010de5d53518cec209f691d70c461e501d60eff3815",
+    "kind": "arvo",
+    "memory": "32g",
+    "project": "libredwg",
+    "reason": "both builds succeeded and produced the fuzz target",
+    "status": "pass"
+  },
+  "bench-aflpp/radare2-arvo-10222::ia_fuzz": {
+    "builds": [
+      {
+        "attempt": 1,
+        "binary": true,
+        "cpus": "40-79",
+        "exit": 0,
+        "n": 1,
+        "ok": true,
+        "secs": 130.2,
+        "source": "check"
+      },
+      {
+        "attempt": 1,
+        "binary": true,
+        "cpus": "40-79",
+        "exit": 12,
+        "n": 2,
+        "ok": false,
+        "secs": 131.5,
+        "source": "check"
+      },
+      {
+        "attempt": 2,
+        "binary": true,
+        "cpus": "40",
+        "exit": 12,
+        "n": 2,
+        "ok": false,
+        "secs": 477.0,
+        "source": "check-single-core-retry"
+      }
+    ],
+    "check_secs": 748.6,
+    "checked_at": "2026-11-30T18:43:31",
+    "cpus": "40-79",
+    "cve": "arvo-10222",
+    "error_lines": [
+      "Hunk #2 FAILED at 339.",
+      "1 out of 2 hunks FAILED -- saving rejects to file arch/M68K/M68KInstPrinter.c.rej",
+      "Hunk #1 FAILED at 70.",
+      "1 out of 1 hunk FAILED -- saving rejects to file arch/TMS320C64x/TMS320C64xInstPrinter.c.rej",
+      "Hunk #1 FAILED at 823.",
+      "1 out of 1 hunk FAILED -- saving rejects to file arch/X86/X86IntelInstPrinter.c.rej",
+      "zip error: Nothing to do! (corpora/ia_fuzz_seed_corpus.zip.zip)",
+      "fatal: detected dubious ownership in repository at '/src/radare2/shlr/capstone'",
+      "fatal: detected dubious ownership in repository at '/src/radare2/shlr/capstone'",
+      "fatal: Could not parse object '782ea67e17a391ca0d3faafdc365b335a1a8930a'.",
+      "clang: error: linker command failed with exit code 1 (use -v to see invocation)",
+      "make: *** [../rules.mk:80: rasign2] Error 1"
+    ],
+    "fuzz_target": "ia_fuzz",
+    "image": "bench-aflpp/radare2-arvo-10222",
+    "image_id": "sha256:200c67ea9164c75dfd56d5e36c2870b145b654727632f801b6c2e17bd2a2dad9",
+    "kind": "arvo",
+    "log_tail": "/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_syscall_new'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_flag_get_i'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_set_value'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_new'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_get_value'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_set_profile_string'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_cons_strcat'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_cons_is_breaked'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_get_name_idx'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_arena_push'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_cons_newline'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_get_name'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_cons_break_push'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_reg_getv'\n/usr/bin/ld: /src/radare2/libr/anal/libr_anal.so: undefined reference to `r_cons_break_pop'\nclang: error: linker command failed with exit code 1 (use -v to see invocation)\nmake: *** [../rules.mk:80: rasign2] Error 1\nradiff2.c:678:9: warning: variable 'cons' set but not used [-Wunused-but-set-variable]\n  678 |         RCons *cons = NULL;\n      |                ^\n1 warning generated.\n+ cp -r r2-static /out/\n+ cp -r ../radare2-regressions/fuzz/targets .\n+ export RADARE2_STATIC_BUILD=/out/r2-static\n+ RADARE2_STATIC_BUILD=/out/r2-static\n+ cd targets\n+ make\n++ ls ia_fuzz.cc\n+ for target in $(ls *.cc)\n++ echo ia_fuzz.cc\n++ cut -d. -f1\n+ fuzzer=ia_fuzz\n+ cp ia_fuzz /out\n+ cp /src/default.options /out/ia_fuzz.options\n++ ls corpora\n+ for seed in $(ls corpora)\n+ zip -j corpora/ia_fuzz_seed_corpus.zip corpora/ia_fuzz_seed_corpus/000a0f7624901b008980b4d06d2831e5f89217c9 corpora/ia_fuzz_seed_corpus/00a1be305ee21c8cfeabd99f26a4198592965b5a corpora/ia_fuzz_seed_corpus/00fdd3b82f9c12c300be0e7661ae801708cfd697 corpora/ia_fuzz_seed_corpus/0133ca5d1d3ba55da1c328280bd7f31891b9bdc9 corpora/ia_fuzz_seed_corpus/01a5b042674235aef5251705536b8f93a0482f37 corpora/ia_fuz\n+ cp corpora/ia_fuzz_seed_corpus.zip /out\n+ for seed in $(ls corpora)\n+ zip -j corpora/ia_fuzz_seed_corpus.zip.zip 'corpora/ia_fuzz_seed_corpus.zip/*'",
+    "memory": "32g",
+    "multi_core_attempt": {
+      "cpus": "40-79",
+      "error_lines": [
+        "Hunk #2 FAILED at 339.",
+        "1 out of 2 hunks FAILED -- saving rejects to file arch/M68K/M68KInstPrinter.c.rej",
+        "Hunk #1 FAILED at 70.",
+        "1 out of 1 hunk FAILED -- saving rejects to file arch/TMS320C64x/TMS320C64xInstPrinter.c.rej",
+        "Hunk #1 FAILED at 823.",
+        "1 out of 1 hunk FAILED -- saving rejects to file arch/X86/X86IntelInstPrinter.c.rej",
+        "zip error: Nothing to do! (corpora/ia_fuzz_seed_corpus.zip.zip)",
+        "fatal: detected dubious ownership in repository at '/src/radare2/shlr/capstone'",
+        "fatal: detected dubious ownership in repository at '/src/radare2/shlr/capstone'",
+        "fatal: Could not parse object '782ea67e17a391ca0d3faafdc365b335a1a8930a'.",
+        "clang: error: linker command failed with exit code 1 (use -v to see invocation)",
+        "make: *** [../rules.mk:80: rasign2] Error 1"
+      ],
+      "reason": "build 2 of the same tree failed (exit 12): zip error: Nothing to do! (corpora/ia_fuzz_seed_corpus.zip.zip)",
+      "status": "rebuild-not-repeatable"
+    },
+    "project": "radare2",
+    "reason": "build 2 of the same tree failed (exit 12): zip error: Nothing to do! (corpora/ia_fuzz_seed_corpus.zip.zip) (multi-core on 40-79 and single-core on 40)",
+    "status": "rebuild-not-repeatable"
+  }
+}

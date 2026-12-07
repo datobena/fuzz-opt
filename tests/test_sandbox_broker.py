@@ -590,67 +590,61 @@ def test_chown_back_outside_a_session_is_named_labelled_and_timed(monkeypatch):
     assert b.chown_back("img", ["/tree"]) is True
 
 
-# --- in-container replay timing (Change 1) ------------------------------------
+# --- replay vs the kept best: one afl-timer run, both builds --------------------
 
-def test_parse_replay_ns_reads_the_in_container_marker():
-    import sandbox.broker as b
-    assert b._parse_replay_ns(
-        "coverage of 10 edges\n__REPLAY_NS__ 211844000\n") == 0.211844
-    assert b._parse_replay_ns("__REPLAY_NS__ 0") == 0.0
+def _timer_blob(best_ns, cand_ns, statuses=None):
+    from afl_timer_fakes import timer_output
+    return timer_output([best_ns, cand_ns], statuses)
 
 
-def test_parse_replay_ns_missing_marker_is_none():
-    import sandbox.broker as b
-    assert b._parse_replay_ns("coverage of 10 edges, no marker here") is None
-    assert b._parse_replay_ns("") is None
-
-
-def test_replay_command_times_inside_the_container_and_keeps_the_exit_code(tmp_path):
-    import sandbox.broker as b
-    script = b._replay_command(_ctx(tmp_path))[-1]
-    assert "s=$(date +%s%N);" in script
-    assert "__REPLAY_NS__ $((e-s))" in script and ">&2" in script
-    assert script.rstrip().endswith("exit $rc")
-    # afl-showmap flags are unchanged.
-    assert "afl-showmap -C -i /corpus -o /dev/null -t 5000+ -m none" in script
-
-
-def test_timed_replay_uses_the_inner_marker_not_the_outer_wall(tmp_path, monkeypatch):
-    import sandbox.broker as b
-    ctx = _ctx(tmp_path)
-    # Coverage reported but no timing marker -> refuse to time it (never fall back
-    # to the outer wall clock).
-    monkeypatch.setattr(b, "_run",
-                        lambda cmd, t, ctx=None: (0, "coverage of 5 edges"))
-    assert b._timed_replay(ctx, str(tmp_path)) is None
-    # With the marker it returns the IN-CONTAINER seconds.
-    monkeypatch.setattr(
-        b, "_run",
-        lambda cmd, t, ctx=None: (0, "coverage of 5 edges\n__REPLAY_NS__ 1500000000\n"))
-    assert b._timed_replay(ctx, str(tmp_path)) == 1.5
-
-
-# --- replay vs the kept best, in alternating pairs (Change 2) -----------------
-
-def test_run_replay_times_best_and_candidate_in_alternating_pairs(tmp_path, monkeypatch):
+def _replay_ctx(tmp_path, monkeypatch):
     import contextlib
     import sandbox.broker as b
+    from lib import afl_timer
     ctx = _ctx(tmp_path)
     ctx.best_dir = str(tmp_path / "best")
     ctx.best_ready = True
     monkeypatch.setattr(b, "core_lock", lambda cpu: contextlib.nullcontext())
-    order = []
+    monkeypatch.setattr(afl_timer, "ensure_timer", lambda image, cpu=None: afl_timer.TimerBinary(
+        path=str(tmp_path / "afl-timer"), version="", image_id="sha256:x"))
+    return ctx
 
-    def fake_timed(c, out_dir):
-        order.append("best" if out_dir == ctx.best_dir else "cand")
-        return 2.0 if out_dir == ctx.best_dir else 1.0
 
-    monkeypatch.setattr(b, "_timed_replay", fake_timed)
+def test_run_replay_times_best_and_candidate_in_one_timer_run(tmp_path, monkeypatch):
+    import sandbox.broker as b
+    ctx = _replay_ctx(tmp_path, monkeypatch)
+    cmds, audit = [], []
+    blob = _timer_blob([[200, 400]] * 2, [[100, 200]] * 2)
+    monkeypatch.setattr(b, "_run", lambda cmd, t, c=None: (cmds.append((cmd, t)) or (0, blob)))
+    monkeypatch.setattr(b, "_audit", lambda c, op, text: audit.append(text))
     r = b._run_replay(ctx, 2)
-    # best 2.0s / candidate 1.0s -> speedup_vs_best 2.0, candidate the faster one.
-    assert r == {"speedup_vs_best": 2.0, "seconds": 1.0, "best_seconds": 2.0}
-    # Pair 0 times best then candidate; pair 1 flips the order.
-    assert order == ["best", "cand", "cand", "best"]
+    # best 600 ns / candidate 300 ns -> speedup_vs_best 2.0; the agent-facing
+    # keys are unchanged.
+    assert r == pytest.approx({"speedup_vs_best": 2.0, "seconds": 300e-9,
+                               "best_seconds": 600e-9})
+    assert len(cmds) == 1
+    cmd, timeout = cmds[0]
+    joined = " ".join(cmd)
+    # The kept best is build 0, the candidate build 1, in ONE container.
+    assert f"{ctx.best_dir}:/b/0:ro" in joined and f"{ctx.out_dir}:/b/1:ro" in joined
+    assert "-k 2" in joined
+    assert timeout == b.REPLAY_TIMEOUT_SECS * 2 * 2
+    assert audit and audit[0].startswith("best-vs-candidate pairs (best_s, cand_s): ")
+    assert "speedup_vs_best=2.0" in audit[0] and "dropped=0" in audit[0]
+    from afl_timer_fakes import ORDER_SEED
+    assert f"order_seed={ORDER_SEED}" in audit[0]
+
+
+def test_run_replay_compares_only_inputs_clean_in_both(tmp_path, monkeypatch):
+    import sandbox.broker as b
+    ctx = _replay_ctx(tmp_path, monkeypatch)
+    st_best = [["O", "O"]] * 2
+    st_cand = [["O", "C"]] * 2                 # input 1 crashes the candidate
+    blob = _timer_blob([[200, 9999]] * 2, [[100, 1]] * 2, [st_best, st_cand])
+    monkeypatch.setattr(b, "_run", lambda cmd, t, c=None: (0, blob))
+    monkeypatch.setattr(b, "_audit", lambda *a: None)
+    r = b._run_replay(ctx, 2)
+    assert r["speedup_vs_best"] == pytest.approx(2.0)
 
 
 def test_run_replay_without_a_kept_best_is_a_failure(tmp_path):
@@ -659,14 +653,29 @@ def test_run_replay_without_a_kept_best_is_a_failure(tmp_path):
     assert b._run_replay(ctx, 3) is None
 
 
-def test_run_replay_fails_if_any_pass_fails(tmp_path, monkeypatch):
-    import contextlib
+@pytest.mark.parametrize("rc,blob", [
+    (124, "timeout"),                                          # container timeout
+    (143, "[broker stopped: the optimizer session ended]"),    # session end
+    (1, "[-] PROGRAM ABORT : Fork server is misbehaving"),     # timer FATAL
+    (0, "M\tbuilds\t2\nR\t0\t0\t0\tO\t5\n"),               # no end line
+])
+def test_run_replay_fails_if_the_timer_run_fails(tmp_path, monkeypatch, rc, blob):
     import sandbox.broker as b
-    ctx = _ctx(tmp_path)
-    ctx.best_dir = str(tmp_path / "best")
-    ctx.best_ready = True
-    monkeypatch.setattr(b, "core_lock", lambda cpu: contextlib.nullcontext())
-    monkeypatch.setattr(b, "_timed_replay", lambda c, d: None)
+    ctx = _replay_ctx(tmp_path, monkeypatch)
+    monkeypatch.setattr(b, "_run", lambda cmd, t, c=None: (rc, blob))
+    monkeypatch.setattr(b, "_audit", lambda *a: None)
+    assert b._run_replay(ctx, 3) is None
+
+
+def test_run_replay_fails_if_the_timer_cannot_be_built(tmp_path, monkeypatch):
+    import sandbox.broker as b
+    from lib import afl_timer
+    ctx = _replay_ctx(tmp_path, monkeypatch)
+
+    def no_timer(image, cpu=None):
+        raise afl_timer.TimerBuildError("img carries no AFL++ source tree")
+    monkeypatch.setattr(afl_timer, "ensure_timer", no_timer)
+    monkeypatch.setattr(b, "_audit", lambda *a: None)
     assert b._run_replay(ctx, 3) is None
 
 

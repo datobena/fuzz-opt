@@ -642,9 +642,16 @@ def noise_floor(rebuild_fn, measure_fn, rounds: int = 2) -> dict:
     pristine rebuild plus `rounds` replay passes.
 
     rebuild_fn() -> out_dir for a fresh build of unmodified source
-    measure_fn(out_dir) -> {"median_time_s": float, ...}
+    measure_fn(out_dir) -> {"median_time_s": float, ...}, optionally with
+    ``per_input_s`` ({input name: seconds}, each input's mean over the
+    passes, the inputs that rebuild ran clean -- lib/afl_replay.measure_binary)
+    and ``order_seed`` (the timer's input-order seed, kept as
+    ``order_seeds``). When every measurement has per_input_s,
+    each rebuild's time is its sum over the inputs clean in ALL rebuilds, so
+    one flaky input dropped from one rebuild cannot widen the spread by its
+    own time; ``common_inputs`` is how many that is.
     """
-    times, errors = [], []
+    times, per_input, seeds, errors = [], [], [], []
     for i in range(max(rounds, 2)):
         try:
             out_dir = rebuild_fn()
@@ -654,19 +661,35 @@ def noise_floor(rebuild_fn, measure_fn, rounds: int = 2) -> dict:
             t = m.get("median_time_s")
             if t:
                 times.append(float(t))
+                per_input.append(m.get("per_input_s"))
+                seeds.append(m.get("order_seed"))
             else:
                 errors.append(f"measure {i}: no median_time_s")
         except Exception as e:  # noqa: BLE001 - never kill a campaign for this
             errors.append(f"{i}: {type(e).__name__}: {e}")
     if len(times) < 2:
         return {"measured": False, "errors": errors, "times_s": times}
+    common_n = None
+    if all(isinstance(p, dict) and p for p in per_input):
+        common = sorted(set.intersection(*(set(p) for p in per_input)))
+        if not common:
+            errors.append("no input ran clean in every rebuild")
+            return {"measured": False, "errors": errors, "times_s": times}
+        times = [sum(float(p[k]) for k in common) for p in per_input]
+        common_n = len(common)
     import statistics
     med = statistics.median(times)
     spread = 100.0 * (max(times) - min(times)) / med if med else None
     return {
         "measured": True,
         "rebuilds": len(times),
+        # Over the inputs clean in every rebuild when the measurements name
+        # their inputs (common_inputs), else each rebuild's own total.
+        "common_inputs": common_n,
+        "inputs_per_rebuild": ([len(p) for p in per_input] if common_n is not None
+                               else None),
         "times_s": [round(t, 4) for t in times],
+        "order_seeds": seeds,
         "median_s": round(med, 4),
         "spread_pct": round(spread, 3) if spread is not None else None,
         # A fold whose measured gain is inside this band is not evidence.

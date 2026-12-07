@@ -5,7 +5,8 @@ Answers "will this project work when I run the experiment?" by executing the sam
 functions run_online() executes before it starts any trial, in the same order, and
 reporting where it breaks:
 
-  1. prework image present
+  1. prework image present, and not recorded as failing the prework
+     double-rebuild check (prework/rebuild_check.py; run_online refuses it)
   2. extract  -- baseline bin + editable source + PoC out of the ARVO image
                  (upstream with --baseline-from: copied from an already-built
                  harness of the same project and sanitizer)
@@ -51,6 +52,7 @@ import config
 import phase2_setup
 import phase3_online
 from lib import afl_launch, docker_util, target_kind, tracked_git
+from prework import rebuild_check
 from prework.prework_build import prework_image_for
 
 
@@ -190,6 +192,11 @@ def preflight(project: str, cpu: int, smoke_secs: int, keep: bool,
         have = subprocess.run(["docker", "image", "inspect", img],
                               capture_output=True).returncode == 0
         if not stage("image", have, image=img):
+            return res
+        # run_online's own refusal (prework/rebuild_check.py): a recorded failure
+        # of the double-rebuild check fails here; no record is a passing note.
+        rb_ok, rb_msg = rebuild_check.campaign_gate(entry)
+        if not stage("rebuild_check", rb_ok, **({"note": rb_msg} if rb_msg else {})):
             return res
 
         t = time.time()

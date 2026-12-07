@@ -43,10 +43,12 @@ one it cannot supply fails the profile loudly.
 from __future__ import annotations
 
 import argparse
+import gzip
 import importlib.util
 import json
 import subprocess
 import os
+import shlex
 import sys
 import time
 import uuid
@@ -121,11 +123,26 @@ tlibs = _load_target_libs()
 PERF_SCRIPT_NAME = "perf_script.txt.gz"
 PERF_SCRIPT_IP_NAME = "perf_script_ip.txt.gz"
 PERF_SCRIPT_STATUS = "perf_script.status"
+# afl-timer's per-pass record of the replay it ran under perf (timer mode).
+TIMER_OUTPUT_NAME = "timer.tsv.gz"
+# Where the replay container sees the harness-supplied afl-timer binary.
+TIMER_MOUNT = "/afl-timer"
+# perf record's control fifos in timer mode (-D -1 --control fifo:CTL,ACK).
+PERF_CTL_FIFO = "/tmp/perf.ctl"
+PERF_ACK_FIFO = "/tmp/perf.ack"
 # Everything a profile attempt writes. Removed before an attempt and after a
 # failed one, so a retry or a resumed run can never pick up a stale report.
 PROFILE_OUTPUTS = ("perf.data", "flat.txt", "callgraph.txt", "children.txt",
                    "dso.txt", PERF_SCRIPT_NAME, PERF_SCRIPT_IP_NAME,
-                   PERF_SCRIPT_STATUS, "hotspots.json", "hotspots.txt")
+                   PERF_SCRIPT_STATUS, "hotspots.json", "hotspots.txt",
+                   TIMER_OUTPUT_NAME)
+
+
+def target_comm(fuzz_target: str) -> str:
+    """The kernel's name (comm) for the target's processes: the executable's
+    basename cut to 15 bytes (TASK_COMM_LEN - 1). The fork server's children
+    inherit it, so it names every process that runs target code."""
+    return Path(fuzz_target).name[:15]
 
 
 def flat_target_share(flat_path, fuzz_target: str) -> float:
@@ -221,8 +238,26 @@ def build_replay_profile_docker_command(
     container_name: str | None = None,
     target_libs: dict | None = None,
     sanitizer_env: list[tuple[str, str]] | None = None,
+    afl_timer: str | Path | None = None,
+    exec_timeout_ms: int = 1000,
+    target_args: list[str] | tuple[str, ...] = (),
 ) -> list[str]:
     """Build a ``docker run`` that perf-records the binary replaying the corpus.
+
+    ``afl_timer`` (the host path of the target image's afl-timer, which the
+    harness builds and passes as ``--afl-timer``): replay through it, the way
+    the replay-speedup gate times builds, and record only the target's own
+    work. perf starts with its events off (``-D -1``); afl-timer runs one
+    unprofiled pass to find the inputs that crash or hang, skips them, starts
+    a fresh fork server, turns the events on over perf's control fifo,
+    replays until at least ``min_sample_seconds`` have passed, and turns them
+    off -- once each, never around a restart of the target's child: perf's
+    "disable" also stops its fork/comm tracking, and a child started while it
+    is off is never named (its samples would all fall outside ``--comms``).
+    The reports are cut to the target's processes (``--comms``; hotspot_table
+    filters the same way), so afl-timer itself never shows. ``exec_timeout_ms`` and ``target_args`` are
+    the trials' afl-fuzz -t and harness arguments. Without it, the afl-showmap
+    loop below, for callers outside the pipeline.
 
     The corpus is mounted read-only and replayed with ``-runs=0`` (each unit once,
     no mutation). The replay is wrapped in a ``while`` loop that keeps relaunching
@@ -284,6 +319,28 @@ def build_replay_profile_docker_command(
     replay_loop = (
         f'if [ -x /out/afl-showmap ]; then {afl_loop}; else {libfuzzer_loop}; fi'
     )
+    timer_mounts: list[str] = []
+    perf_control = ""
+    report_filter = ""
+    if afl_timer:
+        # -k 1: at least one profiled pass, however slow the corpus; -S: then
+        # more until min_sample_seconds of samples (a fast or tiny corpus
+        # repeats). The timer's record goes to /tmp and is compressed into the
+        # artifacts after it exits; its own messages land in fuzzer.log.
+        args = " ".join(shlex.quote(a) for a in target_args)
+        replay_loop = (
+            f"{TIMER_MOUNT} -i /corpus -t {int(exec_timeout_ms)} -k 1 "
+            f"-S {int(min_sample_seconds)} -P {PERF_CTL_FIFO},{PERF_ACK_FIFO} "
+            f"-o /tmp/timer.tsv -b {shlex.quote('/out/' + fuzz_target)} -- {args}; "
+            "rc=$?; gzip -1 -c /tmp/timer.tsv > /artifacts/" + TIMER_OUTPUT_NAME
+            + " 2>/dev/null; exit $rc"
+        )
+        timer_mounts = ["-v", f"{Path(afl_timer).resolve()}:{TIMER_MOUNT}:ro"]
+        perf_control = (f"-D -1 --control fifo:{PERF_CTL_FIFO},{PERF_ACK_FIFO} ")
+        # Reports over the target's processes only, as shares of their samples.
+        report_filter = f"--comms {shlex.quote(target_comm(fuzz_target))} --percentage relative "
+    # Embedded in single quotes below.
+    assert "'" not in replay_loop, replay_loop
     lib_mounts = []
     if target_libs and target_libs.get("ld_library_path") not in (
             None, "", PROFILER_LD_LIBRARY_PATH):
@@ -319,6 +376,7 @@ def build_replay_profile_docker_command(
         "-v", f"{Path(corpus_dir).resolve()}:/corpus:ro",
         "-v", f"{Path(artifact_dir).resolve()}:/artifacts",
         *lib_mounts,
+        *timer_mounts,
         PROFILER_IMAGE,
         "/bin/bash", "-lc",
         (
@@ -350,7 +408,8 @@ def build_replay_profile_docker_command(
             # branch-stack attr at setup on hardware without LBR, so rc is decisive.
             'CG=fp; "$PERF_BIN" record --call-graph lbr -o /tmp/.cgprobe -- true '
             ">/dev/null 2>&1 && CG=lbr; rm -f /tmp/.cgprobe; "
-            '"$PERF_BIN" record -g --call-graph "$CG" -F 997 '
+            + (f"mkfifo {PERF_CTL_FIFO} {PERF_ACK_FIFO}; " if afl_timer else "") +
+            '"$PERF_BIN" record ' + perf_control + '-g --call-graph "$CG" -F 997 '
             "-o /artifacts/perf.data -- "
             f"/bin/bash -c '{replay_loop}' "
             "> /artifacts/fuzzer.log 2>&1 || rc=$?; "
@@ -358,25 +417,25 @@ def build_replay_profile_docker_command(
             # function names (the recorded /out binary is present and perf
             # matches the data).
             'if [ "$rc" -eq 0 ]; then '
-            '"$PERF_BIN" report --stdio --no-children -g none --percent-limit 0.5 '
+            '"$PERF_BIN" report ' + report_filter + '--stdio --no-children -g none --percent-limit 0.5 '
             "-i /artifacts/perf.data > /artifacts/flat.txt 2>>/artifacts/fuzzer.log || rc=$?; "
             # callgraph/dso are SUPPLEMENTARY. Their perf symbolization spawns
             # addr2line, which can SIGPIPE (exit 141) on some perf builds -- and
             # letting that override rc would discard a perfectly good flat.txt.
             # Only record + the flat report gate success; these are best-effort.
-            '"$PERF_BIN" report --stdio -g callee,0.5 --percent-limit 0.5 '
+            '"$PERF_BIN" report ' + report_filter + '--stdio -g callee,0.5 --percent-limit 0.5 '
             "-i /artifacts/perf.data > /artifacts/callgraph.txt 2>>/artifacts/fuzzer.log || true; "
             # Inclusive (self + descendants) ranking: credits each TARGET function
             # with the allocator/libc/kernel cost it drives, so hotspot selection is
             # no longer limited to self-time (where allocation cost hides under the
             # uneditable __asan/libc rows). Best-effort, same as callgraph.
-            '"$PERF_BIN" report --stdio -g caller --children --percent-limit 0.5 '
+            '"$PERF_BIN" report ' + report_filter + '--stdio -g caller --children --percent-limit 0.5 '
             "-i /artifacts/perf.data > /artifacts/children.txt 2>>/artifacts/fuzzer.log || true; "
             # Whole-file DSO breakdown with NO percent floor. flat.txt is cut at
             # 0.5% and its listed rows can sum to as little as 39% of samples,
             # so it cannot answer "how much of this profile is even the target".
             # This can, and metadata.json records the share.
-            '"$PERF_BIN" report --stdio --no-children -g none --sort dso --percent-limit 0 '
+            '"$PERF_BIN" report ' + report_filter + '--stdio --no-children -g none --sort dso --percent-limit 0 '
             "-i /artifacts/perf.data > /artifacts/dso.txt 2>>/artifacts/fuzzer.log || true; "
             # Every sample's full call chain, leaf first, symbols resolved HERE
             # (the /out binary and a matching perf exist only in this container),
@@ -484,6 +543,9 @@ def run_replay_profile(args: argparse.Namespace) -> int:
             container_name=f"poff-replay-{attempt}-{os.getpid()}-{uuid.uuid4().hex[:8]}",
             target_libs=libs,
             sanitizer_env=san_pairs,
+            afl_timer=getattr(args, "afl_timer", None),
+            exec_timeout_ms=getattr(args, "exec_timeout_ms", 1000),
+            target_args=getattr(args, "target_arg", None) or (),
         )
         docker_result = _run(docker_cmd, timeout=timeout)
         docker_rc = docker_result.returncode
@@ -513,8 +575,13 @@ def run_replay_profile(args: argparse.Namespace) -> int:
     dso_share = target_dso_share(dso, args.fuzz_target)
     flat_share = flat_target_share(flat, args.fuzz_target)
 
+    timer = getattr(args, "afl_timer", None)
     metadata = {
         "mode": "replay",
+        # What replayed the corpus under perf: afl-timer (the pipeline), or the
+        # afl-showmap / libFuzzer loop for a caller that passed no timer.
+        "replay_runner": "afl-timer" if timer else "afl-showmap-or-libfuzzer",
+        "timer": timer_summary(artifact_dir / TIMER_OUTPUT_NAME) if timer else None,
         "min_sample_seconds": args.min_sample_seconds,
         "seed": args.seed,
         "cpu": args.cpu,
@@ -545,6 +612,7 @@ def run_replay_profile(args: argparse.Namespace) -> int:
             source_root=getattr(args, "source_root", None),
             harness=getattr(args, "harness", None) or [],
             source_tree=getattr(args, "source_tree", None),
+            keep_comm=target_comm(args.fuzz_target) if timer else None,
         )
         metadata["hotspots"] = hot
     except Exception as e:  # noqa: BLE001 - any failure is a failed profile, loudly
@@ -610,8 +678,12 @@ def read_perf_script_status(path: Path) -> dict:
 
 
 def build_hotspots(*, artifact_dir: Path, out_dir, fuzz_target: str,
-                   source_root: str | None, harness, source_tree=None) -> dict:
+                   source_root: str | None, harness, source_tree=None,
+                   keep_comm: str | None = None) -> dict:
     """hotspots.txt/json from the container's perf script dumps.
+
+    ``keep_comm`` (timer mode: the target's comm): build the table from that
+    process name's samples only, so afl-timer never shows in it.
 
     Returns a summary for metadata.json; raises hotspot_table.HotspotError. The
     dumps are deleted on success (perf.data stays, so they can be regenerated)
@@ -629,7 +701,7 @@ def build_hotspots(*, artifact_dir: Path, out_dir, fuzz_target: str,
         binary=Path(out_dir) / fuzz_target, host_out_dir=out_dir,
         fuzz_target=fuzz_target, out_dir=artifact_dir,
         source_root=source_root, harness_paths=harness, source_tree=source_tree,
-        expected_samples=st["report_samples"], timings=timings)
+        expected_samples=st["report_samples"], timings=timings, keep_comm=keep_comm)
     host_s = time.monotonic() - t0
     for stale in (script, ip_script, artifact_dir / PERF_SCRIPT_STATUS):
         try:
@@ -638,6 +710,8 @@ def build_hotspots(*, artifact_dir: Path, out_dir, fuzz_target: str,
             pass
     tot = res["totals"]
     return {
+        "kept_comm": keep_comm,
+        "other_comm_samples": tot.get("other_comm_samples", 0),
         "total_samples": tot["samples"],
         "target_source_samples": tot["target_attributed"]["samples"],
         "target_source_pct": tot["target_attributed"]["pct"],
@@ -681,6 +755,38 @@ def target_dso_share(dso_path, fuzz_target: str) -> float | None:
         if fuzz_target in parts[1]:
             total = (total or 0.0) + pct
     return total
+
+
+def timer_summary(path) -> dict | None:
+    """afl-timer's P lines (per-pass totals) from ``timer.tsv.gz``: the
+    unprofiled pass 0, and the profiled passes summed (their count, mean pass
+    time over the inputs that ran clean, and ``slowdown``, that mean against
+    pass 0's time over the same inputs -- perf's own cost). None when absent."""
+    try:
+        with gzip.open(path, "rt", errors="replace") as f:
+            rows = [line.rstrip("\n").split("\t") for line in f if line.startswith("P\t")]
+    except (OSError, EOFError):
+        return None
+    passes = {}
+    for r in rows:
+        if len(r) == 11:
+            passes[int(r[1])] = {"ok": int(r[3]), "crash": int(r[4]), "timeout": int(r[5]),
+                                 "skipped": int(r[6]), "ok_ns": int(r[7]),
+                                 "wall_ns": int(r[8]), "n_passes": int(r[10])}
+    p0, p1 = passes.get(0), passes.get(1)
+    if not p0:
+        return None
+    out = {"inputs": p0["ok"] + p0["crash"] + p0["timeout"],
+           "unprofiled_pass_s": round(p0["ok_ns"] / 1e9, 4),
+           "skipped_inputs": p0["crash"] + p0["timeout"]}
+    if p1 and p1["n_passes"]:
+        mean = p1["ok_ns"] / p1["n_passes"]
+        out.update({"profiled_passes": p1["n_passes"],
+                    "profiled_pass_s": round(mean / 1e9, 4),
+                    "profiled_crash_runs": p1["crash"],
+                    "profiled_timeout_runs": p1["timeout"],
+                    "slowdown": round(mean / p0["ok_ns"], 4) if p0["ok_ns"] else None})
+    return out
 
 
 def parse_sanitizer_env(items) -> list[tuple[str, str]]:
@@ -737,6 +843,15 @@ def parse_args() -> argparse.Namespace:
                         help="the target's sanitizer, recorded in metadata.json")
     parser.add_argument("--language", default=None,
                         help="the target's language, recorded in metadata.json")
+    parser.add_argument("--afl-timer", default=None,
+                        help="host path of the target image's afl-timer binary: "
+                             "replay through it and profile only the target's "
+                             "own work (see build_replay_profile_docker_command)")
+    parser.add_argument("--exec-timeout-ms", type=int, default=1000,
+                        help="per-exec timeout for afl-timer (the trials' -t)")
+    parser.add_argument("--target-arg", action="append", default=[],
+                        help="argument passed to the target after -- (the "
+                             "trials' harness argument); repeatable")
     return parser.parse_args()
 
 

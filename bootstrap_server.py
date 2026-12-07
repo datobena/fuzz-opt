@@ -18,6 +18,14 @@ Still manual, because they cannot be automated safely:
     python3 bootstrap_server.py --check      # report readiness, change nothing
     python3 bootstrap_server.py              # build everything missing or stale
     python3 bootstrap_server.py --rebuild-unverified   # ...and pre-stamping images
+
+Each ARVO and upstream image row also carries the prework double-rebuild check
+(prework/rebuild_check.py): an image whose build fails when run a second time on
+one tree reads NOT_REPEATABLE (not ok), because every optimized rebuild of a
+campaign on it would fail -- also when the failure was recorded on an earlier
+build of the image; run_online and run_online_pertrial.sh refuse it too. Not yet
+checked, or passed on a different build, is only noted. (FuzzBench images are
+not listed here, and the check does not apply to them.)
 """
 from __future__ import annotations
 
@@ -29,6 +37,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from prework import rebuild_check
 from prework.build_image import DEFINITION_LABEL, definition_hash, image_tag
 
 REPO = Path(__file__).resolve().parent
@@ -44,6 +53,9 @@ OK, MISSING, FAIL = "OK", "MISSING", "FAIL"
 # An image whose stamped definition hash no longer matches its target dir
 # (STALE), or that predates stamping and so cannot be checked (UNVERIFIED).
 STALE, UNVERIFIED = "STALE", "UNVERIFIED"
+# An image that is fine as built but whose build fails the second time it runs on
+# one tree (prework/rebuild_check.py): every optimized rebuild would fail.
+NOT_REPEATABLE = "NOT_REPEATABLE"
 
 
 def _run(cmd, **kw):
@@ -89,6 +101,34 @@ def image_state(tag: str, target_dir: Path, *, exists=_image_exists,
     if stamped is None:
         return UNVERIFIED
     return OK if stamped == definition(target_dir) else STALE
+
+
+def rebuild_check_lookup(tag: str) -> tuple[str, dict | None, bool | None]:
+    """The image's double-rebuild state, worst over its fuzz targets
+    (rebuild_check.image_state)."""
+    return rebuild_check.image_state(tag)
+
+
+def with_rebuild_check(tag: str, state: str, note: str, *,
+                       lookup=None) -> tuple[str, str]:
+    """Fold the double-rebuild record into an image row. Only an image that is
+    otherwise OK is judged: a blocking record -> NOT_REPEATABLE, also when it was
+    made on an earlier build of the image (a rebuild or transfer changes the ID,
+    not build.sh); an unreadable results file -> FAIL (it cannot vouch for the
+    image); anything else stays OK with the check's state noted."""
+    if state != OK:
+        return state, note
+    lookup = lookup or rebuild_check_lookup
+    try:
+        rb, rec, same = lookup(tag)
+    except rebuild_check.ResultsUnreadable as e:
+        return FAIL, f"rebuild-check results unreadable: {e}"
+    if rb in rebuild_check.BLOCKING:
+        where = "" if same else " (recorded on an earlier build of this image)"
+        return NOT_REPEATABLE, f"{rb}{where}: {(rec or {}).get('reason', '')}"
+    detail = "" if rb in (rebuild_check.PASS, rebuild_check.UNCHECKED, rebuild_check.STALE) \
+        else f" ({(rec or {}).get('reason', '')})"
+    return OK, f"{note}; rebuild check: {rb}{detail}"
 
 
 def _symbolizer_check() -> tuple[bool, str]:
@@ -232,7 +272,7 @@ def check_images() -> list[tuple[str, str, str]]:
             STALE: "stale: definition changed since the image was built",
             UNVERIFIED: "unverified: built before stamping; rebuild with --rebuild-unverified",
         }.get(state, target.name)
-        rows.append((tag, state, note))
+        rows.append((tag, *with_rebuild_check(tag, state, note)))
     rows += _check_upstream_images()
     return rows
 
@@ -261,7 +301,7 @@ def _check_upstream_images() -> list[tuple[str, str, str]]:
                    f"{UPSTREAM_ONBOARD_NOTE}",
             UNVERIFIED: f"unverified: built before stamping; {UPSTREAM_ONBOARD_NOTE}",
         }.get(state, f"upstream {target.name}")
-        rows.append((tag, state, note))
+        rows.append((tag, *with_rebuild_check(tag, state, note)))
     return rows
 
 
@@ -313,8 +353,16 @@ def build_target_images(work: str, *, rebuild_unverified: bool = False
              "--target", str(target), "--work", work],
             cwd=str(REPO),
         )
-        results.append((target.name, OK if r.returncode == 0 else FAIL,
-                        "" if r.returncode == 0 else f"exit {r.returncode}"))
+        note = "" if r.returncode == 0 else f"exit {r.returncode}"
+        if r.returncode == 7:     # run_prework.EXIT_REBUILD_NOT_REPEATABLE
+            note += " (rebuild-not-repeatable: a second build of the same tree fails)"
+        elif r.returncode == 8:   # run_prework.EXIT_CORES_BUSY
+            note += " (refused: a campaign is running)"
+        elif r.returncode == 9:   # run_prework.EXIT_COMPILE_OOM
+            note += " (compile killed at the memory cap, also on one core; --memory)"
+        elif r.returncode == 10:  # run_prework.EXIT_RESULTS_UNREADABLE
+            note += " (rebuild-check results file unreadable)"
+        results.append((target.name, OK if r.returncode == 0 else FAIL, note))
     return results
 
 
@@ -323,7 +371,7 @@ def report(title: str, rows) -> bool:
     worst_ok = True
     for name, status, note in rows:
         mark = {OK: "  ok  ", MISSING: " todo ", FAIL: " FAIL ",
-                STALE: " STALE", UNVERIFIED: "unver."}[status]
+                STALE: " STALE", UNVERIFIED: "unver.", NOT_REPEATABLE: "norep."}[status]
         print(f"  [{mark}] {name}" + (f"  -- {note}" if note else ""))
         if status != OK:
             worst_ok = False
