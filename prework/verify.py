@@ -19,8 +19,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib.crash_classify import (
     SANITIZER_ERROR_RE, is_abort_report, normalize_signature, sanitizer_identity,
-    ubsan_identity, ubsan_signature_matches,
+    ubsan_identity,
 )
+from lib.crash_location import (KEY_DEPTH, MATCH, SHIFT_UNVERIFIED, crash_location,
+                                match_location)
 
 logger = logging.getLogger(__name__)
 
@@ -60,19 +62,38 @@ _DID_NOT_RUN_MARKERS = (
 )
 
 
-def classify_run(blob: str, returncode: int, expected_signature: str,
-                 reference: str | None = None) -> str:
+def classify_run(blob: str, returncode: int, expected_signature: str = "",
+                 reference: str | list[str] | tuple[str, ...] | None = None,
+                 line_map=None) -> str:
     """Classify one PoC replay into a four-state verdict.
 
     Returns one of:
-      "poc_crash"   the target bug fired (SUMMARY matches expected_signature)
-      "other_crash"  a sanitizer fired, but a DIFFERENT bug class
+      "poc_crash"   a sanitizer fired AT THE REFERENCE LOCATION
+      "other_crash"  a sanitizer fired somewhere else -- or there is no
+                     reference to compare with
+      "shift_unverified"  it fired in a fold_* helper where the reference
+                     crashed in the function that helper may have replaced,
+                     and the call site could not be checked against the
+                     pristine sources (``line_map`` unknown): neither a find
+                     nor a miss, reported on its own
       "no_crash"     the target provably ran to completion and did not crash
       "did_not_run"  no proof of execution -- treat as an error, never as a result
+
+    ``reference`` is the target bug's own report: ARVO's repro.log, or the PoC
+    replayed on the baseline build (a list: any of them). The bug is identified
+    by WHERE it fires (lib/crash_location.same_location), never by the label:
+    the label names the memory the pointer landed in, which the harness and an
+    optimizer fold both change without changing the bug. ``expected_signature``
+    (the manifest's label) is accepted for the callers' records and is never
+    compared. Without a reference nothing is "poc_crash": a label cannot say
+    which bug fired. ``line_map`` (lib/crash_location.LineMap) maps the
+    replayed build's source lines to the pristine ones -- its cumulative diff,
+    lib/live_binary.source_line_map -- for the fold shift's call-site check.
 
     Deliberately biased toward "did_not_run": guessing "no_crash" from silence
     is what corrupts a survival-rate measurement.
     """
+    del expected_signature  # reporting only, see above
     m = _SUMMARY_RE.search(blob)
     detected = m.group(1).strip() if m else ""
     if is_abort_report(blob):
@@ -80,19 +101,16 @@ def classify_run(blob: str, returncode: int, expected_signature: str,
         # it aborted without a report (see crash_classify.is_abort_report).
         detected = ""
     # A UBSan finding (FuzzBench bug builds: -fno-sanitize-recover, no stack) has
-    # SUMMARY class "undefined-behavior" for every check; identify it by
-    # check + location instead (lib/crash_classify.ubsan_identity). An ERROR:
-    # report (ASan & co.) always wins, so ASan verdicts are unchanged.
+    # SUMMARY class "undefined-behavior" for every check; its location is the
+    # compiled-in file:line (lib/crash_classify.ubsan_identity). An ERROR:
+    # report (ASan & co.) always wins.
     ub = None if SANITIZER_ERROR_RE.search(blob or "") else ubsan_identity(blob)
     if detected or ub:
-        # Prefer the reference stack when ARVO gave us one: it identifies the bug
-        # by WHERE it fires, not by which sanitizer check won the race.
-        if reference:
-            return "poc_crash" if matches_reference(blob, reference)[0] else "other_crash"
-        if ub:
-            return ("poc_crash" if ubsan_signature_matches(ub, expected_signature)
-                    else "other_crash")
-        return "poc_crash" if signature_matches(detected, expected_signature) else "other_crash"
+        refs = [reference] if isinstance(reference, str) else list(reference or [])
+        results = {match_reference(blob, r, line_map=line_map)[0] for r in refs if r}
+        if MATCH in results:
+            return "poc_crash"
+        return "shift_unverified" if SHIFT_UNVERIFIED in results else "other_crash"
     if any(marker in blob for marker in _DID_NOT_RUN_MARKERS):
         return "did_not_run"
     if EXECUTION_MARKER in blob:
@@ -118,30 +136,32 @@ def compile_command(tag: str, out_dir: str | Path) -> list[str]:
     ]
 
 
-_FRAME_RE = re.compile(r"#\d+ 0x[0-9a-f]+ in ([A-Za-z_][A-Za-z0-9_:]*)")
-_RUNTIME_FRAMES = ("__asan", "__sanitizer", "__interceptor", "__lsan", "__ubsan")
+def report_identity(blob: str, depth: int = KEY_DEPTH) -> tuple[str, list[str]]:
+    """(sanitizer kind, top in-project frames) from a crash report.
 
-
-def report_identity(blob: str, depth: int = 3) -> tuple[str, list[str]]:
-    """(sanitizer kind, top non-runtime frames) from a crash report.
-
-    Parsing is shared with the rest of triage (lib/crash_classify):
-      * "ERROR: <San>: <kind>" -> the printed kind, lowercase classes
-        (heap-buffer-overflow) and deadly signals (SEGV, FPE, BUS) alike;
-      * UBSan -> "ubsan:<check>"; with no stack (print_stacktrace=0, the
-        FuzzBench setting) the compiled-in "file:line" stands in for the frames.
+    The kind is the printed label ("heap-buffer-overflow", "SEGV",
+    "ubsan:<check>"), for reporting. The frames are lib/crash_location's: the
+    crash stack only, runtime/interceptor/libc/libc++ and fold_* frames
+    dropped, function names (a UBSan finding without a stack: its "file:line").
     """
     ident = sanitizer_identity(blob or "")
     if not ident:
         return "", []
-    frames = [f for f in _FRAME_RE.findall(blob) if not f.startswith(_RUNTIME_FRAMES)]
-    if ident.get("sanitizer") == "UndefinedBehaviorSanitizer" and not frames:
-        frames = [ident["location"]]
-    return ident["kind"], frames[:depth]
+    loc = crash_location(blob)
+    frames = [f.func or f.ident for f in loc.frames] if loc else []
+    return (loc.kind if loc else ident["kind"]), frames[:depth]
 
 
-def matches_reference(blob: str, reference: str, depth: int = 3) -> tuple[bool, str]:
-    """Compare a replay against ARVO's OWN reproducer output for the same PoC.
+def matches_reference(blob: str, reference: str, depth: int = KEY_DEPTH,
+                      line_map=None) -> tuple[bool, str]:
+    """(match_reference(...) is MATCH, note)."""
+    result, note = match_reference(blob, reference, depth, line_map)
+    return result == MATCH, note
+
+
+def match_reference(blob: str, reference: str, depth: int = KEY_DEPTH,
+                    line_map=None) -> tuple[str, str]:
+    """Compare a replay against a reference report for the same bug.
 
     The bug class alone is the wrong test in both directions. Too loose: any
     heap-buffer-overflow anywhere in the program passes. Too strict: the SAME
@@ -154,27 +174,37 @@ def matches_reference(blob: str, reference: str, depth: int = 3) -> tuple[bool, 
 
     So the location is the identity: same top frames on the same input means the
     same code performed the same invalid access. The kind label describes which
-    allocation the pointer landed in, which is a harness property. A differing
-    kind is recorded as a deviation, not treated as a different bug.
+    allocation the pointer landed in, which is a harness property (and, after an
+    optimizer fold, a property of the fold). A differing kind is recorded as a
+    deviation, not treated as a different bug. The reference is ARVO's repro.log
+    or the PoC replayed on the baseline build; frames are compared by
+    lib/crash_location.match_location (fold_* helpers and inlining tolerated;
+    ``line_map`` for the replayed build's sources). Returns (MATCH / NO_MATCH /
+    SHIFT_UNVERIFIED, note).
     """
-    kind, frames = report_identity(blob, depth)
-    ref_kind, ref_frames = report_identity(reference, depth)
-    if not frames or not ref_frames:
-        return False, "no reference stack to compare"
-    if frames != ref_frames:
-        return False, f"different location: {frames} vs reference {ref_frames}"
-    if kind != ref_kind:
-        return True, (f"same location, sanitizer kind differs "
-                      f"({ref_kind} -> {kind}); harness allocates the input "
-                      f"differently under AFL++")
-    return True, ""
+    loc, ref = crash_location(blob), crash_location(reference)
+    if not loc or not loc.frames or not ref or not ref.frames:
+        return "no_match", "no reference stack to compare"
+    result = match_location(loc, ref, depth, a_lines=line_map)
+    if result == SHIFT_UNVERIFIED:
+        return result, (f"fold shift not verified: {loc.signature(depth)} vs reference "
+                        f"{ref.signature(depth)} (no source diff to place the call site)")
+    if result != MATCH:
+        return result, (f"different location: {loc.signature(depth)} "
+                        f"vs reference {ref.signature(depth)}")
+    if loc.kind != ref.kind:
+        return result, (f"same location, sanitizer kind differs "
+                        f"({ref.kind} -> {loc.kind})")
+    return result, ""
 
 
 def signature_matches(detected: str, expected: str) -> bool:
-    """True iff a detected ASAN signature is the manifest's expected bug class.
+    """True iff two ASan labels name the same class, access/size suffix aside.
 
     normalize_signature strips the access/size suffix, so "Heap-buffer-overflow
-    READ 8" and "heap-buffer-overflow READ 1" are the same bug class.
+    READ 8" and "heap-buffer-overflow READ 1" are the same bug class. For
+    REPORTING (does the label still read like the manifest's?) only: no verdict
+    uses it, because the label is not the bug's identity (classify_run).
     """
     if not detected:
         return False
@@ -201,7 +231,9 @@ def verify_poc(
         "-v", f"{Path(out_dir).absolute()}:/out:ro",
         "-v", f"{Path(poc).absolute()}:/testcase:ro",
         "--entrypoint", "/bin/bash", tag, "-lc",
-        f"export ASAN_OPTIONS=detect_leaks=0; /out/{fuzz_target} /testcase",
+        # full malloc unwind: an allocation error is located by who asked
+        f"export ASAN_OPTIONS=detect_leaks=0:fast_unwind_on_malloc=0; "
+        f"/out/{fuzz_target} /testcase",
     ]
     try:
         r = subprocess.run(
@@ -219,8 +251,18 @@ def verify_poc(
     ref = ""
     if reference_log and Path(reference_log).is_file():
         ref = Path(reference_log).read_text(errors="replace")
-    status = classify_run(blob, r.returncode, expected_signature, ref or None)
     note = matches_reference(blob, ref)[1] if ref else ""
+    status = classify_run(blob, r.returncode, expected_signature, ref or None)
+    if not ref and status == "other_crash":
+        # No ARVO reference stack: nothing says WHERE the bug is, so a crash
+        # cannot be confirmed as it -- nor refused by its label, which the
+        # AFL++ harness alone changes (heap-buffer-overflow -> use-after-poison).
+        # "crash_unverified": never ready on its own; the label comparison is
+        # kept in the record for whoever checks it by hand.
+        status = "crash_unverified"
+        same = signature_matches(detected, expected_signature)
+        note = (f"UNVERIFIED: no reference stack; label {detected or '?'} "
+                f"{'matches' if same else 'differs from'} {expected_signature}")
     if note:
         logger.info("verify: %s", note)
     return VerifyResult(

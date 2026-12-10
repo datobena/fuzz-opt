@@ -433,16 +433,32 @@ def _map_size_prefix(ctx: BrokerContext) -> str:
 
 
 def _run_build(ctx: BrokerContext) -> tuple[bool, str]:
-    from lib.source_scope import SourceScopeViolation
+    """Build the agent's validated candidate, as recorded.
+
+    The build tree is the trusted pristine tree plus the candidate's recorded
+    cumulative diff (SourceScopeGuard.recorded_build), never the agent's tree or
+    a copy of it; the diff is kept in the audit log. A diff that does not apply
+    fails the build. So does one that turns AddressSanitizer off, before any
+    compile, with the file:line of each site the agent has to remove.
+    """
+    from lib.source_scope import AsanDisabledError, RecordedTreeError, SourceScopeViolation
     if ctx.source_guard is None:
         return False, "Source edit scope rejected: missing host-owned policy"
     try:
-        with ctx.source_guard.snapshot() as candidate:
-            ctx.build_source_dir = str(candidate)
+        with ctx.source_guard.recorded_build() as (tree, diff_text):
+            ctx.build_source_dir = str(tree)
+            _audit(ctx, "build_recorded_diff", diff_text.encode(
+                "utf-8", "surrogateescape").decode("utf-8", "replace"))
             return _run_build_snapshot(ctx)
     except SourceScopeViolation as exc:
         _audit(ctx, "source_scope", str(exc))
         return False, str(exc)
+    except AsanDisabledError as exc:
+        _audit(ctx, "asan_disabled", str(exc))
+        return False, f"BUILD REFUSED by the host: {exc}"
+    except RecordedTreeError as exc:
+        _audit(ctx, "recorded_diff", str(exc))
+        return False, f"BUILD REFUSED by the host: {exc}"
 
 
 def _run_build_snapshot(ctx: BrokerContext) -> tuple[bool, str]:

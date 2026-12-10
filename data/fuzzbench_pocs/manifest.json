@@ -1,5 +1,5 @@
 {
-  "_comment": "Verified PoCs for the six FuzzBench bug benchmarks (Oct 15 2026). A PoC reproduces when the one-shot run's output contains EVERY string in `expect`; a negative control must contain none of the sanitizer markers. Checked by tools/check_fuzzbench_pocs.py.",
+  "_comment": "Verified PoCs for the six FuzzBench bug benchmarks (Oct 15 2026). A PoC reproduces when the one-shot run crashes at the LOCATION of its reference report, <benchmark>/reference/<poc>.log (the PoC replayed on a baseline build; lib/crash_location). The strings listed per PoC document the bug: --record-references stores a reference only when its baseline replay contains every one of them. They never decide a check (several are sanitizer labels, which optimizer folds change). A negative control must contain none of the sanitizer markers. Checked by tools/check_fuzzbench_pocs.py.",
   "mbedtls_fuzz_dtlsclient_7c6b0e": {
     "fuzz_target": "fuzz_dtlsclient",
     "bug": "64-byte memory leak: mbedtls_x509_get_name() does not free its name chain on a parse error; reached from ssl_parse_certificate_request(). Fixed upstream by Mbed-TLS PR #6391.",

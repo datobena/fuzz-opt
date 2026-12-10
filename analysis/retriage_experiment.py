@@ -16,7 +16,12 @@ survived the AFL migration and made the two arms incomparable:
      metadata tier cannot distinguish the target bug from a fold-induced
      false-positive crash, and the optimized binary here reports 669 edges
      against baseline's 827 -- the folds changed it materially. So every
-     artifact is REPLAYED against the manifest's expected signature.
+     artifact is REPLAYED and matched by crash LOCATION against the target
+     bug's reference report: the PoC's repro.log; else the PoC replayed on
+     baseline/bin (stored as poc/baseline_replay.log); else, for a FuzzBench
+     bug benchmark, the stored PoC references (data/fuzzbench_pocs, written by
+     tools/check_fuzzbench_pocs.py --record-references). The manifest's
+     crash_type label never decides (lib/crash_location).
 
 Writes triage_<variant>_<trial>.json per trial and a triage_summary.json per
 experiment. Nothing is overwritten in place without --write-metadata.
@@ -38,9 +43,12 @@ import os as _os
 import sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 
+from pathlib import Path
+
 import config
 import phase3_runner
 from lib import afl_triage, crash_classify
+from lib.crash_location import crash_location
 from lib.provenance import experiment_image
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -61,6 +69,47 @@ def reclassify(crash_times):
     return out, changed
 
 
+def target_reference(exp_dir, key, entry, image, fuzz_target, timeout):
+    """([reference report, ...], where they came from) for the target bug.
+
+    1. ARVO's own reproducer output, poc/repro.log;
+    2. else the PoC (poc/poc_input) replayed on baseline/bin, stored as
+       poc/baseline_replay.log so later runs and readers see the same reference;
+    3. else the FuzzBench bug benchmark's stored PoC references
+       (data/fuzzbench_pocs/<dir>/reference/, any of them is the target bug).
+    ([], reason) when none exists.
+    """
+    poc_dir = os.path.join(exp_dir, key, "poc")
+    repro = os.path.join(poc_dir, "repro.log")
+    if os.path.exists(repro):
+        return [open(repro, errors="replace").read()], repro
+    stored = os.path.join(poc_dir, "baseline_replay.log")
+    if os.path.exists(stored):
+        return [open(stored, errors="replace").read()], stored
+    poc = os.path.join(poc_dir, "poc_input")
+    if os.path.exists(poc):
+        ctx = afl_triage._Ctx(image, os.path.join(exp_dir, key, "baseline", "bin"),
+                              fuzz_target, "", timeout)
+        run = afl_triage.replay_report(ctx, Path(poc))
+        loc = crash_location(run[1]) if run else None
+        if loc is not None and loc.frames and loc.kind != "ABRT":
+            with open(stored, "w") as f:
+                f.write(run[1])
+            return [run[1]], f"{poc} replayed on baseline/bin -> {stored}"
+        why = ("an assert/abort" if loc is not None and loc.kind == "ABRT" else
+               "no symbolized in-project frame" if loc is not None else "no sanitizer report")
+        return [], f"{poc} on baseline/bin gives {why}: no reference location"
+    if entry.get("fuzzbench_dir"):
+        from tools.check_fuzzbench_pocs import stored_references  # noqa: PLC0415
+        refs = stored_references(entry["fuzzbench_dir"])
+        if refs:
+            return list(refs.values()), (f"data/fuzzbench_pocs/{entry['fuzzbench_dir']} "
+                                         f"references {sorted(refs)}")
+        return [], (f"no stored references for {entry['fuzzbench_dir']} "
+                    "(tools/check_fuzzbench_pocs.py --record-references)")
+    return [], f"no {repro}, no {poc}"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--experiment", required=True)
@@ -71,12 +120,10 @@ def main():
                     help="persist corrected crash_type/found_bug into metadata.json")
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--expected-signature", default=None,
-                    help="LAST RESORT. Overrides the manifest's crash_type when no "
-                         "PoC repro.log exists to compare stacks against. Prefer the "
-                         "reference stack, which is used automatically when the PoC's "
-                         "repro.log is present: choosing a label by hand after seeing "
-                         "which one makes the numbers work is fitting the measurement "
-                         "rule to the result.")
+                    help="label recorded in the summary in place of the manifest's "
+                         "crash_type. Reporting only: the target bug is identified by "
+                         "its crash location against a reference report, never by a "
+                         "label")
     args = ap.parse_args()
 
     exp_dir = os.path.join(config.RESULTS_DIR, args.experiment)
@@ -86,13 +133,7 @@ def main():
         logger.error("no manifest entry for %s", args.project)
         return 1
     key = f"{args.project}-{entry['cve']}"
-    # ARVO's own reproducer output for this target. When present, crash identity
-    # comes from the stack, and the manifest label stops mattering.
-    repro = os.path.join(config.RESULTS_DIR, args.experiment, key, "poc", "repro.log")
-    reference = ""
-    if os.path.exists(repro):
-        reference = open(repro, errors="replace").read()
-    expected = args.expected_signature or entry.get("crash_type", "")
+    expected = args.expected_signature or entry.get("crash_type", "") or ""
     fuzz_target = entry.get("fuzz_target", "")
     # The image the experiment ran with (recorded in its provenance), else
     # prework_image_for(entry) (fb-aflpp/<dir> for FuzzBench-parity entries),
@@ -100,13 +141,19 @@ def main():
     # for fuzzbench-kind entries (their images are <project>-arvo-<id>).
     image = (experiment_image(os.path.join(exp_dir, key), entry)
              or f"bench-aflpp/{key}")
-    logger.info("target %s | fuzz_target=%s | identity: %s",
-                key, fuzz_target,
-                f"reference stack from {repro}" if reference
-                else f"sanitizer label {expected!r} (NO repro.log -- weaker)")
+    reference, ref_source = [], "not needed without --reproduce"
+    if args.reproduce:
+        reference, ref_source = target_reference(exp_dir, key, entry, image,
+                                                 fuzz_target, args.timeout)
+        if not reference:
+            logger.error("%s: no reference report for the target bug (%s); a "
+                         "sanitizer label cannot identify it", key, ref_source)
+            return 1
+    logger.info("target %s | fuzz_target=%s | identity: crash location, reference %s",
+                key, fuzz_target, ref_source)
 
     summary = {"experiment": args.experiment, "target": key,
-               "expected_signature": expected, "arms": {}}
+               "expected_signature": expected, "reference": ref_source, "arms": {}}
 
     for variant in ("baseline", "optimized"):
         vdir = os.path.join(exp_dir, key, variant)

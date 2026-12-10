@@ -125,10 +125,12 @@ def test_ubsan_signature_matching():
 # --------------------------------------------------------------------------- #
 def test_replay_env_uses_fuzzbench_ubsan_options_plus_symbolize():
     env = crash_classify.replay_sanitizer_env("detect_leaks=0")
-    assert env["ASAN_OPTIONS"] == "detect_leaks=0"
+    # the full malloc unwind: an allocation error is located by who asked
+    assert env["ASAN_OPTIONS"] == "detect_leaks=0:fast_unwind_on_malloc=0"
     assert env["UBSAN_OPTIONS"].startswith(config.REPLAY_UBSAN_OPTIONS)
-    # The LAST occurrence wins in sanitizer flag parsing.
-    assert env["UBSAN_OPTIONS"].endswith(":symbolize=1")
+    # The LAST occurrence wins in sanitizer flag parsing: names AND inline
+    # frames back on (lib/crash_location keys bugs on source-level frames).
+    assert env["UBSAN_OPTIONS"].endswith(":symbolize=1:symbolize_inline_frames=1")
     assert "print_stacktrace=0" in env["UBSAN_OPTIONS"]
 
 
@@ -186,25 +188,33 @@ def test_classify_artifact_passes_ubsan_options(monkeypatch, tmp_path):
     assert res["class"] == "sanitizer" and res["kind"] == "ubsan:signed-integer-overflow"
     assert res["exit_code"] == 134
     cmd = seen["cmd"]
-    assert "ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0" in cmd
+    assert "ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0:fast_unwind_on_malloc=0" in cmd
     ub = [c for c in cmd if c.startswith("UBSAN_OPTIONS=")]
-    assert ub == [f"UBSAN_OPTIONS={config.REPLAY_UBSAN_OPTIONS}:symbolize=1"]
+    assert ub == [f"UBSAN_OPTIONS={config.REPLAY_UBSAN_OPTIONS}"
+                  ":symbolize=1:symbolize_inline_frames=1"]
 
 
 # --------------------------------------------------------------------------- #
 # lib/afl_triage and lib/crash_classify gold tier
 # --------------------------------------------------------------------------- #
 def test_afl_triage_ubsan_verdict():
-    ctx = afl_triage._Ctx("img", "/out", "t", "undefined-behavior")
+    """Located by its file:line against the reference; the label is recorded."""
+    ctx = afl_triage._Ctx("img", "/out", "t", "undefined-behavior", reference=fx(UBSAN))
     assert afl_triage._verdict(fx(UBSAN), 0, ctx) == (
         "poc_crash", "ubsan:signed-integer-overflow:ub.c:8")
-    ctx = afl_triage._Ctx("img", "/out", "t", "heap-buffer-overflow")
+    # with a stack the same finding still matches (its frame #0 is ub.c:8)
+    assert afl_triage._verdict(fx(UBSAN_STACK), 0, ctx)[0] == "poc_crash"
+    ctx = afl_triage._Ctx("img", "/out", "t", "undefined-behavior", reference=fx(ASAN))
     assert afl_triage._verdict(fx(UBSAN), 0, ctx)[0] == "other_crash"
 
 
-def test_afl_triage_asan_verdict_unchanged():
-    ctx = afl_triage._Ctx("img", "/out", "t", "heap-buffer-overflow READ 1")
+def test_afl_triage_asan_verdict():
+    ctx = afl_triage._Ctx("img", "/out", "t", "heap-buffer-overflow READ 1", reference=fx(ASAN))
     assert afl_triage._verdict(fx(ASAN), 0, ctx) == ("poc_crash", "heap-buffer-overflow")
+    relabelled = fx(ASAN).replace("heap-buffer-overflow", "use-after-poison")
+    assert afl_triage._verdict(relabelled, 0, ctx) == ("poc_crash", "use-after-poison")
+    # unsymbolized frames: no location, so never the target bug
+    assert afl_triage._verdict(fx(ASAN_NOSYM), 0, ctx)[0] == "other_crash"
 
 
 class _R:
@@ -221,7 +231,8 @@ def test_afl_triage_replay_passes_ubsan_options(monkeypatch, tmp_path):
         seen["cmd"] = cmd
         return _R(fx(UBSAN))
     monkeypatch.setattr(afl_triage.subprocess, "run", fake)
-    ctx = afl_triage._Ctx("img", str(tmp_path), "t", "signed-integer-overflow")
+    ctx = afl_triage._Ctx("img", str(tmp_path), "t", "signed-integer-overflow",
+                          reference=fx(UBSAN))
     assert afl_triage._replay(ctx, art)[0] == "poc_crash"
     assert any(c.startswith("UBSAN_OPTIONS=") for c in seen["cmd"])
 
@@ -238,8 +249,11 @@ def test_verify_crash_reproduces_ubsan(monkeypatch, tmp_path):
     ok, sig = crash_classify.verify_crash_reproduces(str(art), str(tmp_path), "t")
     assert ok and sig == "ubsan:signed-integer-overflow:ub.c:8"
     ok, _ = crash_classify.verify_crash_reproduces(
-        str(art), str(tmp_path), "t", expected_signature="heap-buffer-overflow")
+        str(art), str(tmp_path), "t", reference=fx(ASAN))       # elsewhere
     assert not ok
+    ok, _ = crash_classify.verify_crash_reproduces(
+        str(art), str(tmp_path), "t", reference=fx(UBSAN_STACK))  # same line
+    assert ok
     assert any(c.startswith("UBSAN_OPTIONS=") for c in seen["cmd"])
 
 
@@ -248,12 +262,14 @@ def test_verify_crash_reproduces_ubsan(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------- #
 def test_verify_crash_signatures_signature():
     import verify_crash_signatures as V
-    assert V.signature(fx(UBSAN)) == "ubsan:signed-integer-overflow:ub.c:8"
-    assert V.signature(fx(ASAN)) == "heap-buffer-overflow:heap_read"
+    assert V.signature(fx(UBSAN)) == "ubsan:signed-integer-overflow:ub.c:8 at ub.c:8"
+    assert V.signature(fx(ASAN)) == "heap-buffer-overflow at heap_read@ub.c"
     assert V.signature("==1==ERROR: AddressSanitizer: SEGV on unknown address 0x0\n"
-                       "    #0 0x4d in cil_fill_ipaddr x.c:1\n") == "SEGV:cil_fill_ipaddr"
+                       "    #0 0x4d in cil_fill_ipaddr x.c:1\n") == "SEGV at cil_fill_ipaddr@x.c"
     # asserts are not signatures here (they were not before either)
     assert V.signature(fx(ASSERT)) is None
+    assert V.location(fx(ASSERT)) is None
+    assert V.location(fx(ASAN)).key(1) == ("heap_read@ub.c",)
 
 
 def test_verify_crash_signatures_replay_passes_ubsan_options(monkeypatch, tmp_path):
@@ -267,7 +283,8 @@ def test_verify_crash_signatures_replay_passes_ubsan_options(monkeypatch, tmp_pa
         return _R(fx(UBSAN), 0)
     monkeypatch.setattr(V.subprocess, "run", fake)
     assert V.replay("img", tmp_path, "t", art, 3) == fx(UBSAN)
-    assert any(c.startswith("UBSAN_OPTIONS=") and c.endswith(":symbolize=1")
+    assert any(c.startswith("UBSAN_OPTIONS=")
+               and c.endswith(":symbolize=1:symbolize_inline_frames=1")
                for c in seen["cmd"])
 
 
@@ -277,17 +294,20 @@ def test_dedup_and_cross_check_identity():
     assert dedup_crashes.report_identity(fx(UBSAN)) == (
         "ubsan:signed-integer-overflow", ["ub.c:8"])
     kind, frames = dedup_crashes.report_identity(fx(ASAN))
-    assert (kind, frames[:2]) == ("heap-buffer-overflow", ["heap_read", "main"])
-    assert dedup_crashes.abort_identity(fx(ASSERT)) == ("assert", ["as.c:3"])
+    assert (kind, frames[:2]) == ("heap-buffer-overflow", ["heap_read@ub.c", "main@ub.c"])
+    assert dedup_crashes.abort_identity(fx(ASSERT)) == ("assert", ["assert:as.c:3"])
     assert dedup_crashes.report_identity(fx(ASSERT)) == (None, [])
-    assert cross_check_bugs.normalize("ubsan:signed-integer-overflow:ub.c:8") == \
-        "ubsan:signed-integer-overflow:ub.c:8"
+    c = cross_check_bugs.crash_of(fx(UBSAN))
+    assert (c.where, c.label) == ("ub.c:8", "ubsan:signed-integer-overflow:ub.c:8")
+    assert cross_check_bugs.crash_of(fx(ASSERT)).where == "assert:as.c:3"
 
 
 def test_bug_discovery_curve_identity():
     import bug_discovery_curve as B
-    assert B._identity(fx(UBSAN)) == "ubsan:signed-integer-overflow:ub.c:8"
-    assert B._identity(fx(ASAN)) == "heap-use-after-free:heap_read"   # existing alias
+    assert B._identity(fx(UBSAN)) == "ub.c:8"
+    assert B._identity(fx(ASAN)) == "heap_read@ub.c"
+    relabelled = fx(ASAN).replace("heap-buffer-overflow", "use-after-poison")
+    assert B._located(relabelled)[:2] == ("heap_read@ub.c", "use-after-poison")
     assert B._identity(fx(ASSERT)) is None
 
 
@@ -300,8 +320,9 @@ def test_assert_abort_is_not_a_crash(monkeypatch, tmp_path):
                         lambda cmd, **kw: _R(fx(ASSERT), 134))
     ok, _ = crash_classify.verify_crash_reproduces(str(art), str(tmp_path), "t")
     assert not ok
-    assert verify.classify_run(fx(ASSERT), 134, "heap-buffer-overflow") not in (
-        "poc_crash", "other_crash")
+    assert verify.classify_run(fx(ASSERT), 134, "heap-buffer-overflow",
+                               reference=fx(ASSERT)) not in ("poc_crash", "other_crash")
     monkeypatch.setattr(afl_triage.subprocess, "run", lambda cmd, **kw: _R(fx(ASSERT), 134))
-    ctx = afl_triage._Ctx("img", str(tmp_path), "t", "heap-buffer-overflow")
+    ctx = afl_triage._Ctx("img", str(tmp_path), "t", "heap-buffer-overflow",
+                          reference=fx(ASSERT))
     assert afl_triage._replay(ctx, art)[0] not in ("poc_crash", "other_crash")

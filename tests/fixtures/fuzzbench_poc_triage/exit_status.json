@@ -1,0 +1,16 @@
+{
+ "_comment": "Each FuzzBench bug PoC replayed once on its campaign's baseline build under afl_triage's classification options (crash_classify.replay_sanitizer_env('detect_leaks=0'): FuzzBench UBSAN_OPTIONS print_stacktrace=0 + symbolize=1, inline frames, fast_unwind_on_malloc=0), Dec 9 2026; value = the target's exit status.",
+ "exit_status": {
+  "bloaty_fuzz_target_52948c/poc_handbuilt.elf": 134,
+  "bloaty_fuzz_target_52948c/poc_fuzzer_found_r2.elf": 134,
+  "harfbuzz_hb-shape-fuzzer_17863b/poc_clusterfuzz_4523349576908800": 134,
+  "libxml2_xml_e85b9b/poc_fuzzer_found.xml": 134,
+  "mbedtls_fuzz_dtlsclient_7c6b0e/poc_fuzzer_found.bin": 0,
+  "mbedtls_fuzz_dtlsclient_7c6b0e/poc_handbuilt.bin": 0,
+  "mruby_mruby_fuzzer_8c8bbd/poc_handbuilt.rb": 134,
+  "mruby_mruby_fuzzer_8c8bbd/poc_clusterfuzz.rb": 134,
+  "mruby_mruby_fuzzer_8c8bbd/poc_fuzzer_found_mul2exp.rb": 134,
+  "php_php-fuzz-parser_0dbedb/poc_gh9138_segv.php": 134,
+  "php_php-fuzz-parser_0dbedb/poc_gh9136_assert.php": 134
+ }
+}

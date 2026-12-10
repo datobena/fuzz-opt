@@ -368,7 +368,7 @@ Persist a small `current_profile.json` recording the artifact dir plus the top `
    std-library/third-party, allocator, libc and kernel work it triggers, but not the work of other
    target functions it calls — so it is the most a fold confined to that function can save. Its
    `ed` column says whether the function's file is one you can edit (see the reference for `n`
-   rows: generated files and generator inputs).
+   rows: build-generated or gitignored files and generator inputs).
 2. A candidate — one row, or a group of rows that one change fixes together — needs a `caused%`
    (summed, for a group) at least as large as the keep bar of the acceptance gate in step 7 (about
    1%). A smaller row enters only as part of such a group.
@@ -507,6 +507,11 @@ non-negotiable ones:
    not divert mutation pressure toward themselves. This matters more here than in a coverage-gated
    skill: the acceptance gate ignores coverage entirely, so an un-suppressed inserted function would
    silently distort the gradient without the gate ever noticing.
+10. Never turn AddressSanitizer off for any function, including your own `fold_*` helpers: no
+    `no_sanitize("address")` (or `"kernel-address"`, `"all"`), `no_sanitize_address`,
+    `no_address_safety_analysis` or `disable_sanitizer_instrumentation`, in any attribute spelling,
+    `#pragma clang attribute`, or macro that expands to one. The build refuses it. The
+    `no_sanitize("coverage")` of rule 9 stays as it is.
 
 ## Completion Criteria
 

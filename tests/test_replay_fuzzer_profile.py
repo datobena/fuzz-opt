@@ -197,10 +197,13 @@ def test_run_replay_profile_in_timer_mode_keeps_only_the_targets_samples(
         out_dir=tmp_path / "out", corpus_dir=corpus, artifact_dir=artifact_dir,
         fuzz_target="t", min_sample_seconds=60, loop_timeout=1800, seed=1337, cpu=3,
         memory="4g", shm_size="2g", afl_timer=str(tmp_path / "afl-timer"),
-        exec_timeout_ms=1000, target_arg=["2147483647"])
+        exec_timeout_ms=1000, target_arg=["2147483647"],
+        editable_list=str(tmp_path / "editable_files.json"))
     assert profile.run_replay_profile(args) == 0
     assert "-- 2147483647; " in seen["cmd"][-1]
     assert seen["hot"]["keep_comm"] == "t"
+    # The host's edit policy reaches the hotspot table (its `ed` column).
+    assert seen["hot"]["editable_list"] == str(tmp_path / "editable_files.json")
     md = json.loads((artifact_dir / "metadata.json").read_text())
     assert md["replay_runner"] == "afl-timer"
     assert md["timer"] is None                  # the fake container wrote no record

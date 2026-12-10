@@ -277,8 +277,8 @@ def _given_token(seen):
     return token
 
 
-def _run_session(s, tmp_path, **kw):
-    out = tmp_path / "exp" / "out"
+def _run_session(s, tmp_path, out=None, **kw):
+    out = out or tmp_path / "exp" / "out"
     out.mkdir(parents=True)
     return s.run_sandboxed_optimizer(
         source_dir=str(tmp_path), profile_dir=str(tmp_path), out_dir=str(out),
@@ -296,6 +296,30 @@ def test_session_pins_the_agent_container(monkeypatch, tmp_path, pertrial_layout
     assert res["agent_cpus"] == "0-1,32-39"
     # The broker's core is NOT the agent's cpuset.
     assert cmd.count("--cpuset-cpus") == 1
+
+
+def test_online_round_session_mounts_the_rounds_transcripts_dir(monkeypatch, tmp_path,
+                                                                pertrial_layout):
+    """phase3_online hands the session out_dir=<iter>/validation_out. The agent's
+    ~/.claude/projects must then be <iter>/sandbox/transcripts: the dir
+    _carry_forward_agent_memory seeds with the previous round's notes and the
+    host's round-notes check reads."""
+    import phase3_online
+    from pathlib import PurePosixPath
+    from sandbox import launch
+    s, seen = _stub_session(monkeypatch, tmp_path)
+    online_dir = tmp_path / "optimized" / "online" / "trials" / "trial_02"
+    iter_dir = online_dir / "iter_03"
+    _run_session(s, tmp_path, out=iter_dir / "validation_out", agent_cpus="36-39")
+    cmd = seen["cmd"]
+    mounts = [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == "-v"]
+    host = [m[:-len(":" + launch.TRANSCRIPTS_MOUNT)] for m in mounts
+            if m.endswith(":" + launch.TRANSCRIPTS_MOUNT)]
+    assert host == [str(iter_dir / "sandbox" / "transcripts")]
+    # The host check reads the file the prompt names, through that mount.
+    rel = PurePosixPath(launch.ROUND_NOTES_PATH).relative_to(launch.TRANSCRIPTS_MOUNT)
+    assert phase3_online._round_notes_file(str(online_dir), 3) == \
+        iter_dir / "sandbox" / "transcripts" / rel
 
 
 def test_session_uses_the_cpuset_it_is_given(monkeypatch, tmp_path, pertrial_layout):

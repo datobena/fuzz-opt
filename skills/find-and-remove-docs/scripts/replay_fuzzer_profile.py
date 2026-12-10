@@ -613,6 +613,7 @@ def run_replay_profile(args: argparse.Namespace) -> int:
             harness=getattr(args, "harness", None) or [],
             source_tree=getattr(args, "source_tree", None),
             keep_comm=target_comm(args.fuzz_target) if timer else None,
+            editable_list=getattr(args, "editable_list", None),
         )
         metadata["hotspots"] = hot
     except Exception as e:  # noqa: BLE001 - any failure is a failed profile, loudly
@@ -679,7 +680,7 @@ def read_perf_script_status(path: Path) -> dict:
 
 def build_hotspots(*, artifact_dir: Path, out_dir, fuzz_target: str,
                    source_root: str | None, harness, source_tree=None,
-                   keep_comm: str | None = None) -> dict:
+                   keep_comm: str | None = None, editable_list=None) -> dict:
     """hotspots.txt/json from the container's perf script dumps.
 
     ``keep_comm`` (timer mode: the target's comm): build the table from that
@@ -701,7 +702,8 @@ def build_hotspots(*, artifact_dir: Path, out_dir, fuzz_target: str,
         binary=Path(out_dir) / fuzz_target, host_out_dir=out_dir,
         fuzz_target=fuzz_target, out_dir=artifact_dir,
         source_root=source_root, harness_paths=harness, source_tree=source_tree,
-        expected_samples=st["report_samples"], timings=timings, keep_comm=keep_comm)
+        expected_samples=st["report_samples"], timings=timings, keep_comm=keep_comm,
+        editable_list=editable_list)
     host_s = time.monotonic() - t0
     for stale in (script, ip_script, artifact_dir / PERF_SCRIPT_STATUS):
         try:
@@ -834,6 +836,10 @@ def parse_args() -> argparse.Namespace:
                         help="in-image harness source path(s), excluded from "
                              "hotspots.txt (the LLVMFuzzerTestOneInput file is "
                              "always excluded)")
+    parser.add_argument("--editable-list", default=None,
+                        help="host's edit policy for --source-tree (JSON from "
+                             "lib/source_scope.editable_files): the editable "
+                             "flag then matches the host's source-scope guard")
     parser.add_argument("--sanitizer-env", action="append", default=[],
                         metavar="NAME=VALUE",
                         help="replace the default -e NAME=... sanitizer option "

@@ -47,6 +47,7 @@ EXIT_REBUILD_NOT_REPEATABLE = 7
 EXIT_CORES_BUSY = 8
 EXIT_COMPILE_OOM = 9
 EXIT_RESULTS_UNREADABLE = 10
+EXIT_UNVERIFIED_NO_REFERENCE = 11
 
 
 def main() -> int:
@@ -192,6 +193,9 @@ def _compile_verify_recheck(args, meta, target_dir, work, tag, source_dir, poc_p
         "poc_crash": "ready",
         "no_crash": "dropped_bug_gone",
         "other_crash": "dropped_wrong_bug",
+        # crashed, but no ARVO repro.log to say where the bug is: a label
+        # cannot confirm it, so the target is not ready until checked by hand
+        "crash_unverified": "unverified_no_reference",
         "did_not_run": "error_did_not_run",
     }
     result = {
@@ -243,6 +247,11 @@ def _compile_verify_recheck(args, meta, target_dir, work, tag, source_dir, poc_p
             "evidence about the bug. See %s", work / "verify.log",
         )
         return EXIT_VERIFY_INFRA_FAILURE
+    if v.status == "crash_unverified":
+        logger.error("the PoC crashes, but there is no ARVO repro.log to locate the bug "
+                     "by; not marked ready (%s). See %s", v.detected_signature,
+                     work / "verify.log")
+        return EXIT_UNVERIFIED_NO_REFERENCE
     return EXIT_BUG_GONE
 
 

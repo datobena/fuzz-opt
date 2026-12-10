@@ -1,0 +1,9 @@
+{
+  "poc_fuzzer_found.xml": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-libxml2-20261022-1756/libxml2-fuzzbench-900025/baseline/bin",
+    "image": "fb-aflpp/libxml2_xml_e85b9b",
+    "recorded": "2026-12-09T22:35:24",
+    "label": "heap-use-after-free",
+    "location": "xmlXIncludeCopyXPointer@xinclude.c<-xmlXIncludeDoProcess@xinclude.c<-xmlXIncludeProcessTreeFlagsData@xinclude.c"
+  }
+}

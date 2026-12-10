@@ -463,6 +463,274 @@ def test_optimizer_prompts_keep_bounded_variant_search_across_modes(
     assert "never re-profile" in prompt.lower() or "Do not re-profile" in prompt
 
 
+@pytest.mark.parametrize("backend", ["codex", "claude"])
+@pytest.mark.parametrize("use_wrapper_validation", [False, True])
+@pytest.mark.parametrize("retry", [False, True])
+def test_optimizer_prompts_name_the_carried_round_notes_file(
+    monkeypatch, backend, use_wrapper_validation, retry,
+):
+    """Per-trial online rounds with the round-notes skill: initial and retry
+    prompts name one notes file, say it reaches the next round of this trial,
+    say to read it first and update it per change, and say the no-new-files
+    rule covers the source tree, not the notes file."""
+    from sandbox.launch import ROUND_NOTES_PATH
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", True)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL",
+                        phase2_setup.ROUND_NOTES_SKILL)
+    kwargs = {"backend": backend, "use_wrapper_validation": use_wrapper_validation,
+              "per_trial_online": True, "round_n": 3}
+    if retry:
+        prompt = phase2_setup._make_retry_prompt("demo_fuzzer", "compile failed", **kwargs)
+    else:
+        prompt = phase2_setup._make_apply_fuzz_source_folds_prompt_with_mode(
+            "fuzz/target.cc", **kwargs)
+        # The initial prompt's file rule is scoped to the source tree.
+        assert ("Do not add, delete, rename or change permissions of files in "
+                "the source tree (your round notes file is outside it).") in prompt
+    assert prompt.count(ROUND_NOTES_PATH) == 1
+    assert "outside the source tree, so the rule against adding files does not " \
+        "cover it" in prompt
+    assert "carried to the next round of this trial" in prompt
+    assert "Read it first" in prompt
+    assert "update it after every change you try, not only at the end" in prompt
+    # Every session of the round, a retry included, heads the same section.
+    assert prompt.count("This is round 3 of this trial; head your section "
+                        "'Round 3'.") == 1
+    # The agent's own notes only: no host gate data is pointed at.
+    assert "ledger.json" not in prompt
+
+
+def test_unconfined_prompts_promise_no_round_notes(monkeypatch):
+    """PHASE2_SANDBOX=0 has no transcripts mount and no carry, so the prompts
+    must not name a container path or promise the note reaches a next round --
+    even per-trial with the round-notes skill."""
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", False)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL",
+                        phase2_setup.ROUND_NOTES_SKILL)
+    for prompt in (
+        phase2_setup._make_apply_fuzz_source_folds_prompt_with_mode(
+            "fuzz/target.cc", backend="claude", use_wrapper_validation=True,
+            per_trial_online=True),
+        phase2_setup._make_retry_prompt(
+            "demo_fuzzer", "compile failed", backend="claude",
+            use_wrapper_validation=True, per_trial_online=True),
+    ):
+        assert "round notes" not in prompt
+        assert "/home/agent" not in prompt
+        assert phase2_setup._IMPLEMENTATION_SEARCH_POLICY in prompt
+
+
+_NOTES_MARKERS = ("round notes", "notes file", "/home/agent", "outside the source tree",
+                  "in the source tree (", "Round 7", "round 7")
+
+
+def _both_prompts(**kw):
+    return (
+        phase2_setup._make_apply_fuzz_source_folds_prompt_with_mode(
+            "fuzz/target.cc", extra_prompt_directives="LEDGER-X", **kw),
+        phase2_setup._make_apply_fuzz_source_folds_prompt(
+            "fuzz/target.cc", **kw),
+        phase2_setup._make_retry_prompt(
+            "demo_fuzzer", "line1\nerror: boom\n", extra_prompt_directives="LEDGER-X",
+            **kw),
+    )
+
+
+@pytest.mark.parametrize("backend", ["codex", "claude"])
+@pytest.mark.parametrize("use_wrapper_validation", [False, True])
+@pytest.mark.parametrize("skill,per_trial_online", [
+    ("profile-once-fuzz-folds", True),    # old skill, per-trial online loop
+    ("profile-once-fuzz-folds", False),   # old skill, standalone / legacy loop
+    ("find-and-remove-docs", False),      # new skill, standalone / legacy loop
+])
+def test_round_notes_text_only_for_the_new_skill_in_the_per_trial_loop(
+        monkeypatch, backend, use_wrapper_validation, skill, per_trial_online):
+    """Gating: without BOTH the round-notes skill and the per-trial online loop,
+    the prompts carry no notes text, and the per-trial flag changes nothing --
+    the prompts are exactly what they were before round notes existed."""
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", True)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL", skill)
+    kw = {"backend": backend, "use_wrapper_validation": use_wrapper_validation}
+    assert phase2_setup.round_notes_enabled(per_trial_online) is False
+    got = _both_prompts(per_trial_online=per_trial_online, round_n=7, **kw)
+    assert got == _both_prompts(**kw) == _both_prompts(per_trial_online=False, **kw)
+    assert phase2_setup._make_apply_fuzz_source_folds_prompt_with_mode(
+        "fuzz/target.cc", extra_prompt_directives="LEDGER-X", same_round=True,
+        per_trial_online=per_trial_online, round_n=7, **kw) == got[0]
+    if skill == phase2_setup.ROUND_NOTES_SKILL:
+        # ... and the new skill standalone is the old skill's text but its name.
+        monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL",
+                            "profile-once-fuzz-folds")
+        old = _both_prompts(per_trial_online=True, **kw)
+        assert got == tuple(p.replace("profile-once-fuzz-folds", skill) for p in old)
+    for prompt in got:
+        for marker in _NOTES_MARKERS:
+            assert marker not in prompt, marker
+    # The file rule keeps its original wording.
+    assert ("Do not add, delete, rename or change permissions of files. Protected "
+            in got[0])
+
+
+def test_round_notes_enabled_needs_skill_loop_and_sandbox(monkeypatch):
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", True)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL", "find-and-remove-docs")
+    assert phase2_setup.round_notes_enabled(True) is True
+    assert phase2_setup.round_notes_enabled(False) is False
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", False)
+    assert phase2_setup.round_notes_enabled(True) is False
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", True)
+    for other in ("profile-once-fuzz-folds", "apply-fuzz-source-folds"):
+        monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL", other)
+        assert phase2_setup.round_notes_enabled(True) is False
+
+
+def _notes_optimize_harness(monkeypatch, tmp_path, agent_steps, *, skill, sandbox=True):
+    """optimize_and_build with the prebuild stubbed and the agent replaced by
+    ``agent_steps``: one callable per session, called with the source dir,
+    returning the session result. A library file (lib.c) is there to edit.
+    Returns (run, prompts); run(**kw) calls optimize_and_build."""
+    # optimize_and_build sets os.environ["FUZZ_TARGET"]; restored after the test.
+    monkeypatch.setenv("FUZZ_TARGET", os.environ.get("FUZZ_TARGET", ""))
+    src, diff, _ = _optimize_and_build_harness(monkeypatch, tmp_path)
+    (src / "lib.c").write_text("int lib(void) { return 0; }\n")
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", sandbox)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL", skill)
+    monkeypatch.setattr(phase2_setup, "_prebuild_phase2_corpus_and_profile",
+                        lambda env, target: True)
+    prompts, steps = [], iter(agent_steps)
+    ok = {"ok": True, "timed_out": False, "stdout": "", "stderr": ""}
+
+    def agent(src_dir, prompt, **k):
+        prompts.append(prompt)
+        return next(steps)(Path(src_dir)) or ok
+    monkeypatch.setattr(phase2_setup, "_invoke_agent_capture", agent)
+
+    def run(**kw):
+        return phase2_setup.optimize_and_build(
+            str(src), "demo_fuzzer", str(diff), project="demo",
+            codex_extra_env=_prebuild_env(tmp_path), use_wrapper_validation=True, **kw)
+    return run, prompts
+
+
+_NOTES_GATES = [  # (skill, per_trial_online, sandbox) -> gated on?
+    ("find-and-remove-docs", True, True, True),
+    ("find-and-remove-docs", False, True, False),     # standalone / legacy loop
+    ("find-and-remove-docs", True, False, False),     # unconfined
+    ("profile-once-fuzz-folds", True, True, False),   # old skill
+]
+
+
+@pytest.mark.parametrize("skill,per_trial_online,sandbox,gated", _NOTES_GATES)
+def test_optimize_and_build_threads_the_per_trial_flag_into_every_prompt(
+        monkeypatch, tmp_path, skill, per_trial_online, sandbox, gated):
+    """optimize_and_build hands per_trial_online to the initial AND the retry
+    prompt builder, so only a gated agent is told about the notes file. Flow:
+    the first session edits lib.c and the build fails -> retry prompt; that
+    session reverts the edit -> no change, so the initial prompt is re-sent in
+    the same round, and says so only when gated."""
+    from sandbox.launch import ROUND_NOTES_PATH
+
+    def edit(src):
+        (src / "lib.c").write_text("int lib(void) { return 1 }\n")
+
+    def revert(src):
+        (src / "lib.c").write_text("int lib(void) { return 0; }\n")
+    run, prompts = _notes_optimize_harness(
+        monkeypatch, tmp_path, [edit, revert, lambda src: None], skill=skill,
+        sandbox=sandbox)
+    ok = run(build_fn=lambda: (False, "lib.c:1:27: error: expected ';' before '}'"),
+             max_attempts=3, per_trial_online=per_trial_online, round_n=5)
+    assert ok is False
+    assert len(prompts) == 3
+    initial, retry, again = prompts
+    assert "Build errors:" in retry and "expected ';'" in retry
+    assert "Build errors:" not in initial and "Build errors:" not in again
+    for prompt in prompts:
+        assert prompt.count(ROUND_NOTES_PATH) == (1 if gated else 0)
+        # All three sessions of round 5 are told to head the same section.
+        assert prompt.count("head your section 'Round 5'") == (1 if gated else 0)
+    hint = phase2_setup._same_round_notes_hint(5)
+    assert hint not in initial and hint not in retry
+    assert (hint in again) is gated
+    if not gated:
+        assert "Round 5" not in "".join(prompts)
+        assert again == initial      # re-sent unchanged, as before round notes
+
+
+@pytest.mark.parametrize("skill,per_trial_online,sandbox,gated", _NOTES_GATES)
+def test_auth_retry_resends_the_initial_prompt_as_the_same_round(
+        monkeypatch, tmp_path, skill, per_trial_online, sandbox, gated):
+    """An auth failure re-sends the initial prompt in the same round; a gated
+    agent is told to continue this round's notes section and budget."""
+    monkeypatch.setattr(phase2_setup, "_is_auth_failure", lambda out, err: True)
+    monkeypatch.setattr(phase2_setup, "_reseed_credentials_after_auth_failure",
+                        lambda: True)
+    run, prompts = _notes_optimize_harness(
+        monkeypatch, tmp_path,
+        [lambda src: {"ok": False, "timed_out": False, "stdout": "401",
+                      "stderr": "", "credential": "oauth_file"},
+         lambda src: None], skill=skill, sandbox=sandbox)
+    assert run(build_fn=lambda: (True, ""), max_attempts=2,
+               per_trial_online=per_trial_online, round_n=5) is False
+    assert len(prompts) == 2
+    hint = phase2_setup._same_round_notes_hint(5)
+    assert hint not in prompts[0]
+    assert (hint in prompts[1]) is gated
+    if gated:
+        # The first session died at startup ("401") and wrote no section, so
+        # the top section is the PREVIOUS round's: the hint names this round's
+        # section by number and says to open it if it is missing.
+        for prompt in prompts:
+            assert prompt.count("head your section 'Round 5'") == 1
+        assert ("continue the 'Round 5' section of your round notes, or open it "
+                "if it does not exist yet; the variant budget does not reset."
+                in prompts[1])
+        assert "this round's section" not in prompts[1]
+    else:
+        assert prompts[1] == prompts[0]
+        assert "Round 5" not in prompts[0]
+
+
+@pytest.mark.parametrize("backend", ["codex", "claude"])
+@pytest.mark.parametrize("use_wrapper_validation", [False, True])
+@pytest.mark.parametrize("skill,per_trial_online,sandbox,gated", _NOTES_GATES)
+def test_same_round_hint_is_one_line_and_only_when_gated(
+        monkeypatch, backend, use_wrapper_validation, skill, per_trial_online,
+        sandbox, gated):
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", sandbox)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL", skill)
+    kw = {"backend": backend, "use_wrapper_validation": use_wrapper_validation,
+          "per_trial_online": per_trial_online, "round_n": 4}
+    first = phase2_setup._make_apply_fuzz_source_folds_prompt_with_mode(
+        "fuzz/target.cc", **kw)
+    again = phase2_setup._make_apply_fuzz_source_folds_prompt_with_mode(
+        "fuzz/target.cc", same_round=True, **kw)
+    hint = phase2_setup._same_round_notes_hint(4)
+    assert "'Round 4' section" in hint
+    assert hint not in first
+    if gated:
+        lines = again.split("\n")
+        assert lines.count(hint) == 1        # its own line
+        lines.remove(hint)
+        assert "\n".join(lines) == first    # nothing else differs
+    else:
+        assert again == first
+    # Nothing about the target or the gate.
+    for word in ("demo", "gate", "speedup", "kept", "rejected"):
+        assert word not in hint.lower()
+
+
+def test_round_notes_path_is_inside_the_carried_memory_dir():
+    """The prompt's path must land in a dir _carry_forward_agent_memory copies:
+    <transcripts mount>/<project dir>/memory/ (it globs */memory)."""
+    from pathlib import PurePosixPath
+    from sandbox import launch
+    rel = PurePosixPath(launch.ROUND_NOTES_PATH).relative_to(launch.TRANSCRIPTS_MOUNT)
+    assert len(rel.parts) == 3 and rel.parts[1] == "memory"
+    # The CLI names its project dir after the agent's cwd (/work/src -> -work-src).
+    assert rel.parts[0] == launch.SRC_MOUNT.replace("/", "-") == "-work-src"
+
+
 def test_invoke_codex_uses_dangerous_bypass_and_model_env(monkeypatch):
     calls = []
 
@@ -1660,6 +1928,7 @@ def test_prebuild_passes_source_root_and_harness_to_the_profiler(monkeypatch, tm
     env["PHASE2_PROFILE_SOURCE_ROOT"] = "/src/demo"
     env["PHASE2_PROFILE_SOURCE_TREE"] = "/host/tree/demo"
     env["PHASE2_PROFILE_HARNESS"] = "/src/demo/fuzz/demo_fuzzer.c"
+    env["PHASE2_PROFILE_EDITABLE_LIST"] = "/host/diff/editable_files.json"
     monkeypatch.setattr(phase2_setup, "_dir_has_files", lambda d: True)
     cmds = []
 
@@ -1674,6 +1943,7 @@ def test_prebuild_passes_source_root_and_harness_to_the_profiler(monkeypatch, tm
     assert cmd[cmd.index("--source-root") + 1] == "/src/demo"
     assert cmd[cmd.index("--source-tree") + 1] == "/host/tree/demo"
     assert cmd[cmd.index("--harness") + 1] == "/src/demo/fuzz/demo_fuzzer.c"
+    assert cmd[cmd.index("--editable-list") + 1] == "/host/diff/editable_files.json"
 
 
 def test_profile_sanity_floor_is_an_absolute_sample_count(monkeypatch, tmp_path):
@@ -1765,6 +2035,10 @@ def test_optimize_and_build_never_starts_the_agent_when_prebuild_fails(monkeypat
     assert seen["PHASE2_PROFILE_SOURCE_ROOT"] == "/src/demo"
     assert seen["PHASE2_PROFILE_HARNESS"] == "/src/demo/fuzz/demo_fuzzer.c"
     assert seen["PHASE2_PROFILE_SOURCE_TREE"] == str(src.resolve())
+    # ... and which of its files are editable: the source-scope guard's own policy.
+    listed = json.loads(Path(seen["PHASE2_PROFILE_EDITABLE_LIST"]).read_text())
+    from lib.source_scope import editable_files
+    assert listed == editable_files(src, harness=src / "fuzz" / "demo_fuzzer.c")
 
 
 @pytest.mark.parametrize("empty_env", [None, {}])

@@ -13,7 +13,8 @@ def _ctx(tmp_path, image=UP, ccache_dir=""):
         image=image, source_dir=str(tmp_path), out_dir=str(tmp_path / "out"),
         corpus_dir=str(tmp_path), fuzz_target="t", project="libssh", cpu=3,
         ccache_dir=ccache_dir,
-        source_guard=SimpleNamespace(snapshot=lambda: nullcontext(tmp_path)))
+        source_guard=SimpleNamespace(snapshot=lambda: nullcontext(tmp_path),
+                                     recorded_build=lambda: nullcontext((tmp_path, ''))))
 
 
 def test_build_command_upstream_uses_cache_when_env_set(tmp_path):

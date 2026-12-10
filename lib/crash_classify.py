@@ -36,11 +36,12 @@ Two tiers of classification:
 
   * `verify_crash_reproduces` — GOLD STANDARD. Replays a crash artifact on the
     target binary and confirms it actually crashes under the sanitizer, and
-    (optionally) that the reported signature matches the manifest's expected
-    crash type. This additionally catches (a) fold-induced FALSE-POSITIVE
-    crashes that are not the target bug, and (b) NON-REPRODUCIBLE / flaky
-    crashes (e.g. libavc's multithreaded decoder, where most recorded crashes
-    don't replay). Run it when you need a fully trustworthy count.
+    (optionally) that it crashes at a reference report's location
+    (lib/crash_location; the label never decides). This additionally catches
+    (a) fold-induced FALSE-POSITIVE crashes that are not the target bug, and
+    (b) NON-REPRODUCIBLE / flaky crashes (e.g. libavc's multithreaded decoder,
+    where most recorded crashes don't replay). Run it when you need a fully
+    trustworthy count.
 """
 from __future__ import annotations
 
@@ -73,7 +74,14 @@ _INFRA_EXIT_CODES = (125, 126, 127)
 # -- verified on assimp, where disabling this single option reconciles our build
 # with the upstream reference on 3042/3042 artifacts. OSS-Fuzz's own runner
 # (/bin/arvo) disables it for the same reason.
-ASAN_REPLAY_OPTIONS = "detect_leaks=0:alloc_dealloc_mismatch=0"
+#
+# fast_unwind_on_malloc=0: an allocation error's, a bad/double free's and a
+# leak's stack is a MALLOC stack, which the fast (frame-pointer) unwinder cuts
+# short -- on the parity mruby build it stopped at mrb_default_allocf, the
+# allocator wrapper, so every mruby allocation failure had the same location.
+# Classification replays are one-shot, so the slow unwind costs little.
+MALLOC_UNWIND = "fast_unwind_on_malloc=0"
+ASAN_REPLAY_OPTIONS = f"detect_leaks=0:alloc_dealloc_mismatch=0:{MALLOC_UNWIND}"
 
 # A sanitizer abort that produced no SUMMARY line (truncated output, or a
 # non-ASan abort such as an assertion). Distinguishes a real abort from a docker
@@ -282,6 +290,8 @@ def ubsan_signature_matches(ident: dict | None, expected: str | None) -> bool:
 
     Accepts the full signature, "ubsan:<check>", the bare check name, the
     location ("file:line"), or OSS-Fuzz's generic "undefined-behavior" label.
+    Reporting only: no verdict uses it (bugs are matched by crash location,
+    lib/crash_location).
     """
     if not ident or not expected:
         return False
@@ -306,6 +316,18 @@ def replay_sanitizer_env(asan_options: str, *, symbolize: bool = True,
     "#0 0x4d862a in heap_read ub.c:14" becomes "#0 0x4d862a (/w/ub+0x4d862a)").
     Every frame-keyed identity in this repo needs those names. The UBSan
     identity itself does not depend on symbolization.
+
+    It also appends symbolize_inline_frames=1, against FuzzBench's 0. With
+    inline frames off the symbolizer prints only the PHYSICAL function, so a
+    stack depends on what the inliner decided: an optimizer edit that changes
+    an inlining decision renames the crash frame, and a fold_* helper that was
+    inlined disappears (verified with clang -O1 -gline-tables-only in
+    fb-aflpp/libxml2_xml_e85b9b). With them on, the folded and the baseline
+    binary print the same source-level chain, which is what
+    lib/crash_location keys bugs on. Report text only; nothing else changes.
+
+    And, with ``symbolize``, ASAN_OPTIONS gets fast_unwind_on_malloc=0 (see
+    ASAN_REPLAY_OPTIONS) unless the caller set it.
     """
     if ubsan_options is None:
         try:
@@ -317,7 +339,10 @@ def replay_sanitizer_env(asan_options: str, *, symbolize: bool = True,
             ubsan_options = ("abort_on_error=1:print_stacktrace=0:"
                              "symbolize=0:symbolize_inline_frames=0")
     if symbolize:
-        ubsan_options = f"{ubsan_options}:symbolize=1" if ubsan_options else "symbolize=1"
+        sym = "symbolize=1:symbolize_inline_frames=1"
+        ubsan_options = f"{ubsan_options}:{sym}" if ubsan_options else sym
+        if "fast_unwind_on_malloc" not in (asan_options or ""):
+            asan_options = f"{asan_options}:{MALLOC_UNWIND}" if asan_options else MALLOC_UNWIND
     return {"ASAN_OPTIONS": asan_options, "UBSAN_OPTIONS": ubsan_options}
 
 
@@ -431,22 +456,48 @@ def verify_crash_reproduces(
     artifact_path: str,
     out_dir: str,
     fuzz_target: str,
-    expected_signature: str | None = None,
+    reference: str | None = None,
     timeout: int = 120,
     image: str = RUNNER_IMAGE,
+    line_map=None,
 ) -> tuple[bool, str]:
     """Replay one crash artifact on the target binary; confirm it really crashes.
 
     Returns (reproduced, detected_signature). `reproduced` is True only if the
-    binary aborts under the sanitizer on this input AND — when
-    `expected_signature` (e.g. the manifest crash_type) is given — the detected
-    ASan bug-class matches it. This is the strongest "is it the target bug?"
-    signal: it rejects fold-induced false positives and non-reproducible flakes.
+    binary aborts under the sanitizer on this input AND -- when `reference`
+    (the target bug's own report, e.g. its PoC replayed on the baseline) is
+    given -- it crashes at the reference's LOCATION
+    (lib/crash_location.same_location). The detected label is returned for
+    the record and never compared: the harness and optimizer folds relabel one
+    bug (heap-buffer-overflow -> use-after-poison, ...). This is the strongest
+    "is it the target bug?" signal: it rejects fold-induced false positives and
+    non-reproducible flakes.
 
     Requires docker, the built target in `out_dir`, and the artifact file.
     """
+    crashed, detected, blob = replay_crash(artifact_path, out_dir, fuzz_target,
+                                           timeout=timeout, image=image)
+    if not crashed:
+        return False, detected
+    if reference:
+        from lib.crash_location import MATCH, SHIFT_UNVERIFIED, match_location  # noqa: PLC0415
+        result = match_location(blob, reference, a_lines=line_map)
+        if result == SHIFT_UNVERIFIED:
+            return False, f"{detected} [shift_unverified]"
+        return result == MATCH, detected
+    return True, detected
+
+
+def replay_crash(artifact_path: str, out_dir: str, fuzz_target: str,
+                 timeout: int = 120, image: str = RUNNER_IMAGE) -> tuple[bool, str, str]:
+    """(crashed, detected_signature, output) of one classification replay.
+
+    `crashed` needs positive evidence that a sanitizer fired; an assert/abort
+    is not a crash. `detected_signature` is the label (UBSan:
+    "ubsan:<check>:<file>:<line>"), "timeout" on a timeout.
+    """
     if not (os.path.isfile(artifact_path) and os.path.isdir(out_dir)):
-        return False, ""
+        return False, "", ""
     # Stage the artifact under a neutral name. AFL writes `id:000000,sig:06,...`
     # and archives crash dirs as `crashes.<ts>` with colons in the timestamp;
     # docker parses colons in a -v spec as field separators, so mounting either
@@ -470,7 +521,7 @@ def verify_crash_reproduces(
             r = subprocess.run(cmd, capture_output=True, text=True,
                                errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
-            return False, "timeout"
+            return False, "timeout", ""
     blob = (r.stdout or "") + (r.stderr or "")
     m = _SUMMARY_RE.search(blob)
     detected = m.group(1).strip() if m else ""
@@ -492,14 +543,8 @@ def verify_crash_reproduces(
         logger.warning(
             "verify_crash_reproduces: infrastructure failure (exit %s), not a crash: %s",
             r.returncode, blob.strip().splitlines()[0][:160] if blob.strip() else "no output")
-        return False, ""
+        return False, "", blob
     crashed = bool(detected) or _SANITIZER_ABORT_RE.search(blob) is not None
     if is_abort_report(blob):
         crashed = False   # assert/abort, not a bug (see is_abort_report)
-    if not crashed:
-        return False, detected
-    if expected_signature:
-        if ubsan:
-            return ubsan_signature_matches(ubsan, expected_signature), detected
-        return normalize_signature(detected) == normalize_signature(expected_signature), detected
-    return True, detected
+    return crashed, detected, blob

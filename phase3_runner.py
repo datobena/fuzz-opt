@@ -1085,8 +1085,9 @@ def _classify_trial_crashes(trial, crash_times, dirs) -> dict:
     # Reserved cores only (0..RESERVED_CORES-1): trials own everything above.
     cpu = max(int(getattr(config, "RESERVED_CORES", 1)) - 1, 0)
     counts = {"sanitizer": 0, "assert": 0, "abort": 0, "nocrash": 0, "infra": 0}
-    # classify_artifact's UBSan default; recorded so the provenance names both.
-    ubsan_opts = config.REPLAY_UBSAN_OPTIONS + ":symbolize=1"
+    # What classify_artifact actually runs with (replay_sanitizer_env appends
+    # symbolize=1, inline frames and the full malloc unwind); recorded as such.
+    ran = crash_classify.replay_sanitizer_env(opts, ubsan_options=config.REPLAY_UBSAN_OPTIONS)
     first_real = None
     ordered = sorted(crash_times, key=lambda e: e.get("timestamp_s") or 0)
     for entry in ordered[:cap]:
@@ -1096,7 +1097,7 @@ def _classify_trial_crashes(trial, crash_times, dirs) -> dict:
             continue
         res = provenance.classify_artifact(image, bin_dir, target, art,
                                            cpu=cpu, asan_options=opts,
-                                           ubsan_options=ubsan_opts)
+                                           ubsan_options=config.REPLAY_UBSAN_OPTIONS)
         entry["classified"] = res["class"]
         entry["sanitizer_kind"] = res["kind"]
         entry["crash_frame"] = res["frame"]
@@ -1108,8 +1109,8 @@ def _classify_trial_crashes(trial, crash_times, dirs) -> dict:
         "artifacts_total": len(crash_times),
         "capped_at": cap,
         "counts": counts,
-        "asan_options": opts,
-        "ubsan_options": ubsan_opts,
+        "asan_options": ran["ASAN_OPTIONS"],
+        "ubsan_options": ran["UBSAN_OPTIONS"],
         # The honest time-to-bug: first artifact that is actually a sanitizer
         # crash, not merely the first file AFL wrote into crashes/.
         "time_to_first_sanitizer_crash_s": first_real,

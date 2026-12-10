@@ -1,7 +1,8 @@
 """prework/verify.py shares lib/crash_classify's ASan+UBSan parsing.
 
-ASan verdicts (all ARVO results) must not move; UBSan findings from FuzzBench
-bug builds get a real identity instead of the generic "undefined-behavior".
+Verdicts come from the crash LOCATION against a reference (lib/crash_location);
+UBSan findings from FuzzBench bug builds are located by their file:line instead
+of the generic "undefined-behavior" label.
 """
 from prework.verify import classify_run, matches_reference, report_identity
 
@@ -23,12 +24,15 @@ SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /src/mruby/src/vm.c:1234
 """
 
 
-def test_asan_identity_and_verdicts_unchanged():
+def test_asan_identity_and_verdicts():
     assert report_identity(ASAN) == ("heap-buffer-overflow",
                                      ["parse_box", "read_file", "LLVMFuzzerTestOneInput"])
-    assert classify_run(ASAN, 1, "Heap-buffer-overflow READ 4") == "poc_crash"
-    assert classify_run(ASAN, 1, "stack-buffer-overflow") == "other_crash"
     assert classify_run(ASAN, 1, "x", reference=ASAN) == "poc_crash"
+    # the label never decides: no reference, no poc_crash; relabelled, still a match
+    assert classify_run(ASAN, 1, "Heap-buffer-overflow READ 4") == "other_crash"
+    poisoned = ASAN.replace("heap-buffer-overflow", "use-after-poison")
+    assert classify_run(poisoned, 1, "Heap-buffer-overflow READ 4", reference=ASAN) == "poc_crash"
+    assert classify_run(SEGV, 1, "Heap-buffer-overflow READ 4", reference=ASAN) == "other_crash"
 
 
 def test_uppercase_deadly_signal_kind_is_recognised():
@@ -39,18 +43,30 @@ def test_uppercase_deadly_signal_kind_is_recognised():
 def test_ubsan_gets_check_and_location_identity():
     kind, frames = report_identity(UBSAN)
     assert kind == "ubsan:signed-integer-overflow"
-    assert frames == ["/src/mruby/src/vm.c:1234"]
-    assert classify_run(UBSAN, 1, "signed-integer-overflow") == "poc_crash"
-    assert classify_run(UBSAN, 1, "undefined-behavior") == "poc_crash"
-    assert classify_run(UBSAN, 1, "ubsan:signed-integer-overflow:/src/mruby/src/vm.c:1234") \
-        == "poc_crash"
-    assert classify_run(UBSAN, 1, "integer-divide-by-zero") == "other_crash"
+    assert frames == ["vm.c:1234"]
+    assert classify_run(UBSAN, 1, "signed-integer-overflow", reference=UBSAN) == "poc_crash"
+    assert classify_run(UBSAN, 1, "signed-integer-overflow") == "other_crash"
     other_line = UBSAN.replace("1234", "99")
+    assert classify_run(other_line, 1, "", reference=UBSAN) == "other_crash"
     assert matches_reference(UBSAN, UBSAN)[0]
     assert not matches_reference(other_line, UBSAN)[0]
+
+
+def test_ubsan_finding_matches_an_asan_reference_at_its_line():
+    """bloaty's null access: an old build reports an ASan SEGV at
+    debug_info.h:360, a parity build a stackless UBSan finding at the same line."""
+    segv = ("==1==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000\n"
+            "    #0 0x4d2 in bloaty::dwarf::CU::ReadTopLevelDIE() "
+            "/src/bloaty/src/dwarf/debug_info.h:360:7\n")
+    ub = ("/src/bloaty/src/dwarf/debug_info.h:360:7: runtime error: member access "
+          "within null pointer of type 'const AbbrevTable'\n"
+          "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior "
+          "/src/bloaty/src/dwarf/debug_info.h:360:7 in\n")
+    assert classify_run(ub, 1, "", reference=segv) == "poc_crash"
 
 
 def test_asan_report_wins_over_a_ubsan_line():
     blob = UBSAN.replace("SUMMARY: UndefinedBehaviorSanitizer", "note") + ASAN
     assert report_identity(blob)[0] == "heap-buffer-overflow"
-    assert classify_run(blob, 1, "heap-buffer-overflow") == "poc_crash"
+    assert classify_run(blob, 1, "", reference=ASAN) == "poc_crash"
+    assert classify_run(blob, 1, "", reference=UBSAN) == "other_crash"

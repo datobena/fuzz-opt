@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 from prework import fb_ccache, upstream_ccache
 from prework.prework_build import prework_image_for, rebuild_with_prework_image
-from lib import tracked_git, source_scope
+from lib import tracked_git, source_scope, recorded_tree
 from lib import corpus as corpus_util
 from lib import cpu_ledger
 from lib import docker_util
@@ -1651,6 +1651,8 @@ def run_baseline_profile(*, replay_profile, out_dir, corpus_dir, profile_dir,
         cmd += ["--source-tree", env["PHASE2_PROFILE_SOURCE_TREE"]]
     if env.get("PHASE2_PROFILE_HARNESS"):
         cmd += ["--harness", env["PHASE2_PROFILE_HARNESS"]]
+    if env.get("PHASE2_PROFILE_EDITABLE_LIST"):
+        cmd += ["--editable-list", env["PHASE2_PROFILE_EDITABLE_LIST"]]
     if env.get("PHASE2_SANITIZER_ENV"):
         # Upstream targets: profile under the trials' sanitizer options, the
         # same ones the broker gate exports, so hotspots and gate agree.
@@ -2540,6 +2542,8 @@ def _make_apply_fuzz_source_folds_prompt(
     harness_path: str, use_wrapper_validation: bool = False,
     backend: str = "codex",
     extra_prompt_directives: str | None = None,
+    per_trial_online: bool = False,
+    round_n: int | None = None,
 ) -> str:
     """Build the initial agent prompt for phase 2 source-fold optimization."""
     return _make_apply_fuzz_source_folds_prompt_with_mode(
@@ -2547,6 +2551,8 @@ def _make_apply_fuzz_source_folds_prompt(
         use_wrapper_validation=use_wrapper_validation,
         backend=backend,
         extra_prompt_directives=extra_prompt_directives,
+        per_trial_online=per_trial_online,
+        round_n=round_n,
     )
 
 
@@ -2575,16 +2581,96 @@ _IMPLEMENTATION_SEARCH_POLICY = (
 )
 
 
+# The optimizer skill that defines round notes (its "## Round notes" section).
+# The older skills never read or write such a file, so their prompts never name it.
+ROUND_NOTES_SKILL = "find-and-remove-docs"
+
+
+def round_notes_enabled(per_trial_online: bool) -> bool:
+    """Whether this round's agent keeps round notes (sandbox.launch.ROUND_NOTES_PATH).
+
+    All three must hold:
+      - ``per_trial_online``: the caller is the online per-trial loop, the only
+        one with a next round of the same trial for the notes to reach
+        (phase3_online._carry_forward_agent_memory). Standalone phase 2 and the
+        legacy shared-optimizer loop pass False;
+      - the selected skill is ROUND_NOTES_SKILL, the one that reads them;
+      - the sandbox is on: unconfined (PHASE2_SANDBOX=0, debug only) there is no
+        transcripts mount for the file to live in.
+    phase3_online uses the same answer for its record-only notes check.
+    """
+    return (bool(per_trial_online)
+            and getattr(config, "PHASE2_OPTIMIZER_SKILL", None) == ROUND_NOTES_SKILL
+            and bool(getattr(config, "PHASE2_SANDBOX", True)))
+
+
+def _round_notes_directive(per_trial_online: bool = False,
+                           round_n: int | None = None) -> str:
+    """Prompt text naming the agent's round-notes file, or "" when the round
+    keeps none (round_notes_enabled).
+
+    The file sits in the sandbox's per-round transcripts mount, which
+    phase3_online._carry_forward_agent_memory carries to the next round of the
+    same trial. The notes hold only what the agent did and measured: nothing
+    host-side (ledger.json, gate verdicts, the host's notes check) is ever
+    written into them. ``round_n`` (the trial's round number, which says
+    nothing about the target) names the section the agent heads, so every
+    session of a round, a retry included, writes to the same one.
+    """
+    if not round_notes_enabled(per_trial_online):
+        return ""
+    from sandbox.launch import ROUND_NOTES_PATH
+    text = (
+        f"Your round notes file is {ROUND_NOTES_PATH}. It is outside the source "
+        "tree, so the rule against adding files does not cover it: create it if "
+        "missing. It is carried to the next round of this trial. Read it first, "
+        "and update it after every change you try, not only at the end."
+    )
+    if round_n is not None:
+        text += (f" This is round {round_n} of this trial; head your section "
+                 f"'Round {round_n}'.")
+    return text
+
+
+def _same_round_notes_hint(round_n: int | None) -> str:
+    """Added to the initial prompt when a round re-sends it after an earlier
+    session of the SAME round (an auth retry, or a session after one that left
+    no change), and only with round notes on. Without it the agent would take
+    the initial prompt for a new round: open a new notes section and reset its
+    variant budget. The section may not exist yet -- an earlier session that
+    died at startup (an auth failure) wrote none -- so the hint names it by
+    round number rather than "this round's section", which an agent could take
+    for the previous round's section at the top of the file."""
+    section = (f"the 'Round {round_n}' section" if round_n is not None
+               else "this round's section")
+    which = f"round {round_n}" if round_n is not None else "the current round"
+    return (f"This session continues {which} after an earlier session of it "
+            f"ended: continue {section} of your round notes, or open it if it "
+            "does not exist yet; the variant budget does not reset.")
+
+
 def _make_apply_fuzz_source_folds_prompt_with_mode(
     harness_path: str, use_wrapper_validation: bool = False,
     backend: str = "codex",
     extra_prompt_directives: str | None = None,
+    per_trial_online: bool = False,
+    same_round: bool = False,
+    round_n: int | None = None,
 ) -> str:
     """Build the initial agent prompt for phase 2 source-fold optimization.
 
     ``extra_prompt_directives`` (optional) is appended verbatim; the online loop
     uses it to pass the soft attempt-ledger ("already tried, avoid unless changed").
+    ``per_trial_online``: the caller is the online per-trial loop; the prompt
+    names the round notes file only then (round_notes_enabled), and otherwise
+    is unchanged.
+    ``same_round``: an earlier session of this round already ran; with round
+    notes on, the prompt says so (_same_round_notes_hint). No effect otherwise.
+    ``round_n``: the trial's round number; with round notes on, it names the
+    notes section to write. No effect otherwise.
     """
+    notes = _round_notes_directive(per_trial_online, round_n)
+    same_round_hint = _same_round_notes_hint(round_n) if notes and same_round else ""
     validation_lines = [
         "The outer phase 2 wrapper performs the authoritative rebuild and "
         "smoke-run after you finish.",
@@ -2599,10 +2685,16 @@ def _make_apply_fuzz_source_folds_prompt_with_mode(
         "(target-source functions ranked by the cost they cause, sanitizer and "
         "allocator work included); use children.txt and callgraph.txt only to "
         "drill into a candidate's call tree. Do not re-profile.",
+        *([notes] if notes else []),
+        *([same_round_hint] if same_round_hint else []),
         _IMPLEMENTATION_SEARCH_POLICY,
         "Report the cumulative speedup at the end.",
         "The host enforces existing library source/header files only. Do not "
-        "add, delete, rename or change permissions of files. Protected "
+        "add, delete, rename or change permissions of files"
+        # The rule is about the source tree; the notes file lives outside it.
+        + (" in the source tree (your round notes file is outside it)"
+           if notes else "")
+        + ". Protected "
         "harness/support paths and non-source files are verified by the host "
         "before every build. A violation rejects that build: restore the listed "
         "protected paths and metadata, keep valid library edits, and retry. "
@@ -2690,8 +2782,14 @@ def _make_retry_prompt(
     fuzz_target: str, build_log: str, use_wrapper_validation: bool = False,
     backend: str = "codex",
     extra_prompt_directives: str | None = None,
+    per_trial_online: bool = False,
+    round_n: int | None = None,
 ) -> str:
-    """Build the follow-up agent prompt after an outer phase-2 build failure."""
+    """Build the follow-up agent prompt after an outer phase-2 build failure.
+
+    ``per_trial_online`` and ``round_n`` as in
+    _make_apply_fuzz_source_folds_prompt_with_mode.
+    """
     # The raw tail of the build log, sanitizer output included: the agent may
     # see any bug the run has hit, and needs the real error to fix its edit.
     error_excerpt = "\n".join(build_log.strip().split("\n")[-200:])
@@ -2722,6 +2820,7 @@ def _make_retry_prompt(
             "profile (profile_once/hotspots.txt); never re-profile, build a "
             "corpus, or run the fuzzer."
         )
+    notes = _round_notes_directive(per_trial_online, round_n)
     prompt = (
         f"You are optimizing the fuzz target '{fuzz_target}' in the current "
         f"source tree using {_skill_mention(backend)}. The previous "
@@ -2729,7 +2828,8 @@ def _make_retry_prompt(
         f"Build errors:\n```\n{error_excerpt}\n```\n\n"
         "Diagnose and repair remaining compilation or smoke-test issues using "
         "the same hypothesis/variant ledger from the previous session. "
-        f"{_IMPLEMENTATION_SEARCH_POLICY} "
+        + (f"{notes} " if notes else "")
+        + f"{_IMPLEMENTATION_SEARCH_POLICY} "
         f"{validation_text} Keep harness code, fuzz-only support files, "
         "build scripts, Dockerfiles, and project metadata unchanged.\n"
         + _HEADLESS_SYNC_DIRECTIVE
@@ -3116,8 +3216,23 @@ def optimize_and_build(
     use_wrapper_validation: bool = False,
     extra_prompt_directives: str | None = None,
     deadline: float | None = None,
+    pristine_dir: str | None = None,
+    per_trial_online: bool = False,
+    round_n: int | None = None,
 ) -> bool:
-    """Keep the host-owned edit boundary for the complete optimize/build round."""
+    """Keep the host-owned edit boundary for the complete optimize/build round.
+
+    ``pristine_dir``: the experiment's trusted, never-edited copy of
+    ``source_dir`` (online rounds). Every host build compiles it plus the
+    candidate's recorded cumulative diff. None: this round's own trusted
+    baseline copy plays that part (a single-round optimizer).
+
+    ``per_trial_online``: the caller is the online per-trial loop, whose next
+    round of the same trial receives the agent's round notes; it gates the
+    notes text in the prompts (round_notes_enabled). Every other caller leaves
+    it False and gets the prompts unchanged. ``round_n``: that loop's round
+    number, named in the notes text only (the section the agent heads).
+    """
     # A quarantined tree must not be staged, Git-committed or profiled again.
     source_scope.require_recovered(source_dir)
     # A resumed/re-run output directory must not reject a fresh valid round
@@ -3126,13 +3241,16 @@ def optimize_and_build(
     if old_report.exists():
         old_report.replace(old_report.with_name(
             'source_scope_violation.previous-' + uuid.uuid4().hex + '.json'))
+    _archive_asan_refusal(diff_output_dir, 'previous')
     with source_scope.scope_session():
         try:
             result = _optimize_and_build(
                 source_dir, fuzz_target, diff_output_dir, project, build_fn,
                 max_attempts=max_attempts, codex_extra_env=codex_extra_env,
                 use_wrapper_validation=use_wrapper_validation,
-                extra_prompt_directives=extra_prompt_directives, deadline=deadline)
+                extra_prompt_directives=extra_prompt_directives, deadline=deadline,
+                pristine_dir=pristine_dir, per_trial_online=per_trial_online,
+                round_n=round_n)
             guard = source_scope.current_guard()
             if guard is not None:
                 guard.validate()     # final check before any caller can accept
@@ -3172,6 +3290,9 @@ def _optimize_and_build(
     use_wrapper_validation: bool = False,
     extra_prompt_directives: str | None = None,
     deadline: float | None = None,
+    pristine_dir: str | None = None,
+    per_trial_online: bool = False,
+    round_n: int | None = None,
 ) -> bool:
     """Run the full optimize→build→fix loop until the build succeeds.
 
@@ -3252,6 +3373,15 @@ def _optimize_and_build(
         raise PrebuildFailedError(
             "no profiling env was passed, so no fixed corpus or profile can be "
             "prebuilt; refusing to start an agent without them", stage="env")
+    # The hotspot table's `ed` column takes the SAME policy, inputs and tree the
+    # source-scope guard below enforces (source_scope.editable_files), so a row
+    # marked editable is one the guard accepts edits to, and vice versa.
+    excludes = getattr(config, "SOURCE_SCOPE_EXCLUDE_GLOBS", {}).get(project, ())
+    scope_harness = harness_host or (Path(source_dir) / _find_harness_source(source_dir, fuzz_target))
+    editable_list = Path(diff_output_dir) / "editable_files.json"
+    editable_list.write_text(json.dumps(source_scope.editable_files(
+        source_dir, harness=scope_harness, exclude_globs=excludes), indent=1))
+    codex_extra_env["PHASE2_PROFILE_EDITABLE_LIST"] = str(editable_list)
     with cpu_ledger.timed("profile_prebuild", cores=1) as _pinfo:
         _prebuilt = _prebuild_phase2_corpus_and_profile(codex_extra_env, fuzz_target)
         _pinfo["ok"] = bool(_prebuilt)
@@ -3267,11 +3397,10 @@ def _optimize_and_build(
 
     # Capture AFTER trusted staging/profiling, before the first agent. The
     # policy lives outside all agent mounts and survives retries unchanged.
-    excludes = getattr(config, "SOURCE_SCOPE_EXCLUDE_GLOBS", {}).get(project, ())
     guard = source_scope.start_guard(
-        source_dir, harness=harness_host or (Path(source_dir) / _find_harness_source(source_dir, fuzz_target)),
-        exclude_globs=excludes,
-        report_path=Path(diff_output_dir) / 'source_scope_violation.json')
+        source_dir, harness=scope_harness, exclude_globs=excludes,
+        report_path=Path(diff_output_dir) / 'source_scope_violation.json',
+        pristine_dir=pristine_dir)
 
     for attempt in range(max_attempts):
         # Choose prompt based on whether we have a previous build failure
@@ -3281,6 +3410,11 @@ def _optimize_and_build(
                 use_wrapper_validation=use_wrapper_validation,
                 backend=backend,
                 extra_prompt_directives=extra_prompt_directives,
+                per_trial_online=per_trial_online,
+                # attempt > 0 here: an auth retry or a session after one that
+                # left no change re-sends the initial prompt within this round.
+                same_round=attempt > 0,
+                round_n=round_n,
             )
             logger.info(
                 "Invoking %s via %s (attempt %d/%d)...",
@@ -3301,6 +3435,8 @@ def _optimize_and_build(
                 use_wrapper_validation=use_wrapper_validation,
                 backend=backend,
                 extra_prompt_directives=extra_prompt_directives,
+                per_trial_online=per_trial_online,
+                round_n=round_n,
             )
             logger.info(
                 "Re-invoking %s to fix + continue (attempt %d/%d)...",
@@ -3441,62 +3577,92 @@ def _optimize_and_build(
                     f.write(codex_result["stderr"])
             return False
 
-        # Save current diff
-        diff_result = subprocess.run(
-            _git + ["diff", "HEAD"],
-            cwd=source_dir, capture_output=True, text=True,
-        )
-        # optimization.diff is the ROUND's result and is what the caller reads to
-        # decide whether anything was applied -- so the winning attempt must land
-        # there whichever attempt it was. Writing only attempt_<n>.diff meant a
-        # round that succeeded on a retry was recorded as "no changes" and
-        # reverted: libxml2 lost a gate-validated 1.276x that way, because its
-        # first attempt died on an expired token and the second attempt's work
-        # went to a filename nothing reads.
-        with open(os.path.join(diff_output_dir, "optimization.diff"), "w") as f:
-            f.write(diff_result.stdout)
-        if attempt > 0:                      # keep the per-attempt copy for forensics
-            with open(os.path.join(diff_output_dir,
-                                   f"attempt_{attempt}.diff"), "w") as f:
-                f.write(diff_result.stdout)
-
-        if not diff_result.stdout.strip():
-            if attempt == 0:
-                # The round's most important artifact when nothing lands: the
-                # agent's own account of what it tried and why it reverted it.
-                _save_agent_session_output(
-                    diff_output_dir, attempt, codex_result,
-                    note="round produced NO source changes -- the agent either "
-                         "reverted every fold it tried (its own replay timing "
-                         "rejected them) or never applied one. The report below "
-                         "is the only record of what was attempted.")
-                logger.warning("No changes made by %s", config.PHASE2_OPTIMIZER_SKILL)
-                return False
-            logger.warning(
-                "Codex made no changes on attempt %d", attempt + 1
-            )
-            # Re-invoke with the skill prompt next time (fresh start)
-            build_log = None
-            continue
-
-        # Save change summary
-        stat_result = subprocess.run(
-            _git + ["diff", "--stat", "HEAD"],
-            cwd=source_dir, capture_output=True, text=True,
-        )
-        with open(os.path.join(diff_output_dir, "changes_summary.txt"), "w") as f:
-            f.write(stat_result.stdout)
-
-        # All agent and broker writers are gone here. Preserve the validated
-        # candidate while the authoritative legacy build mutates this path
-        # (configure/objects/generated files); those host build artifacts are
-        # not agent edits and must not become the next round's edit policy.
+        # The round's diff and the build input come from ONE validated private
+        # copy of the tree (guard.snapshot), taken after all agent and broker
+        # writers are gone. Both diffs are byte comparisons of every file
+        # (lib/recorded_tree), never `git diff`: git skips gitignored files and
+        # stops at a nested .git, so a build could compile edits no recorded
+        # diff contains (selinux: flex output edited, compiled, never recorded).
         with guard.snapshot() as candidate:
             try:
-                _clean_build_artifacts(source_dir)
-                success, build_log = build_fn()
-            finally:
-                guard.restore(candidate)
+                round_diff = recorded_tree.tree_diff(guard.baseline, candidate)
+            except recorded_tree.RecordedTreeError as exc:
+                round_diff = None
+                success, build_log = False, f"BUILD REFUSED by the host: {exc}"
+            if round_diff is not None:
+                # optimization.diff is the ROUND's result (vs the round's trusted
+                # baseline) and is what the caller reads to decide whether anything
+                # was applied -- so the winning attempt must land there whichever
+                # attempt it was. Writing only attempt_<n>.diff meant a round that
+                # succeeded on a retry was recorded as "no changes" and reverted:
+                # libxml2 lost a gate-validated 1.276x that way, because its first
+                # attempt died on an expired token and the second attempt's work
+                # went to a filename nothing reads.
+                _write_diff(os.path.join(diff_output_dir, "optimization.diff"), round_diff)
+                if attempt > 0:                      # keep the per-attempt copy for forensics
+                    _write_diff(os.path.join(diff_output_dir,
+                                             f"attempt_{attempt}.diff"), round_diff)
+
+                if not round_diff.strip():
+                    if attempt == 0:
+                        # The round's most important artifact when nothing lands: the
+                        # agent's own account of what it tried and why it reverted it.
+                        _save_agent_session_output(
+                            diff_output_dir, attempt, codex_result,
+                            note="round produced NO source changes -- the agent either "
+                                 "reverted every fold it tried (its own replay timing "
+                                 "rejected them) or never applied one. The report below "
+                                 "is the only record of what was attempted.")
+                        logger.warning("No changes made by %s", config.PHASE2_OPTIMIZER_SKILL)
+                        return False
+                    logger.warning(
+                        "Codex made no changes on attempt %d", attempt + 1
+                    )
+                    # Re-invoke with the skill prompt next time (fresh start)
+                    build_log = None
+                    continue
+
+                # Save change summary
+                with open(os.path.join(diff_output_dir, "changes_summary.txt"), "w") as f:
+                    f.write(recorded_tree.diffstat(round_diff))
+
+                # The authoritative build compiles ONLY the trusted pristine tree
+                # (timestamps kept) plus the candidate's recorded cumulative diff,
+                # written before the build: what is built is what is recorded. It
+                # runs at the live path, so in-container paths (and ccache keys)
+                # are unchanged; the candidate is restored afterwards, dropping the
+                # host build's configure/object/generated files, which are not
+                # agent edits and must not become the next round's edit policy.
+                # A diff that does not apply fails the build; nothing falls back
+                # to the agent's tree.
+                #
+                # A candidate that turns AddressSanitizer off is refused before the
+                # live tree is touched: never built, never gated. Its report
+                # (ASAN_REFUSAL_REPORT) names the round's outcome; the next attempt
+                # is told exactly what to remove, as for any refused build.
+                _archive_asan_refusal(diff_output_dir, 'superseded')
+                try:
+                    try:
+                        cumulative = guard.recorded_diff(candidate)
+                        _write_diff(os.path.join(diff_output_dir, CANDIDATE_CUMULATIVE_DIFF),
+                                    cumulative)
+                        guard.build_in_place(candidate, cumulative)
+                    except source_scope.AsanDisabledError as exc:
+                        success, build_log = False, f"BUILD REFUSED by the host: {exc}"
+                        Path(diff_output_dir, ASAN_REFUSAL_REPORT).write_text(json.dumps(
+                            {'ok': False, 'stage': 'asan_disabled', 'attempt': attempt,
+                             'findings': [str(f) for f in exc.findings]}, indent=2))
+                        logger.error(
+                            "BUILD REFUSED for %s/%s (attempt %d): the candidate turns "
+                            "AddressSanitizer off at %d site(s): %s", project, fuzz_target,
+                            attempt + 1, len(exc.findings),
+                            "; ".join(str(f) for f in exc.findings[:5]))
+                    except recorded_tree.RecordedTreeError as exc:
+                        success, build_log = False, f"BUILD REFUSED by the host: {exc}"
+                    else:
+                        success, build_log = build_fn()
+                finally:
+                    guard.restore(candidate)
         guard.validate()
 
         log_path = os.path.join(diff_output_dir, f"build_log_{attempt}.txt")
@@ -3517,6 +3683,29 @@ def _optimize_and_build(
 
     logger.error("Build failed after %d attempts for %s", max_attempts, project)
     return False
+
+
+# The cumulative diff (vs the experiment's pristine tree) of the candidate a
+# round's authoritative build compiled, written before that build. phase3_online
+# copies it to cumulative.diff when the round is kept.
+CANDIDATE_CUMULATIVE_DIFF = "candidate_cumulative.diff"
+
+# Written when the latest authoritative build of a round was refused because the
+# candidate turns AddressSanitizer off (lib/asan_policy); {"ok": false, ...}, read
+# with source_scope.active_rejection. phase3_online reports the round as
+# rejected-asan-disabled. Moved aside (forensics kept) before the next host build.
+ASAN_REFUSAL_REPORT = "asan_disabled.json"
+
+
+def _archive_asan_refusal(diff_output_dir, why: str) -> None:
+    report = Path(diff_output_dir) / ASAN_REFUSAL_REPORT
+    if report.exists():
+        report.replace(report.with_name(f"asan_disabled.{why}-{uuid.uuid4().hex}.json"))
+
+
+def _write_diff(path, text: str) -> None:
+    """Write a recorded diff byte-exactly (non-UTF-8 bytes survive)."""
+    Path(path).write_bytes(text.encode("utf-8", "surrogateescape"))
 
 
 def _make_arvo_build_container_cmd(

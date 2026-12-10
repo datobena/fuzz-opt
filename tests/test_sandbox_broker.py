@@ -15,7 +15,8 @@ def _ctx(tmp_path):
     return BrokerContext(
         image="bench-aflpp/x-arvo-1", source_dir=str(tmp_path), out_dir=str(tmp_path),
         corpus_dir=str(tmp_path), fuzz_target="t", project="x", cpu=3,
-        source_guard=SimpleNamespace(snapshot=lambda: nullcontext(tmp_path)),
+        source_guard=SimpleNamespace(snapshot=lambda: nullcontext(tmp_path),
+                                     recorded_build=lambda: nullcontext((tmp_path, ''))),
     )
 
 

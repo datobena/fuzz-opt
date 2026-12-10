@@ -1,0 +1,9 @@
+{
+  "poc_clusterfuzz_4523349576908800": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-bug-harfbuzz/harfbuzz-fuzzbench-900024/baseline/bin",
+    "image": "bench-fb/harfbuzz_hb-shape-fuzzer_17863b",
+    "recorded": "2026-12-09T22:35:32",
+    "label": "SEGV",
+    "location": "OT::avar::map_coords@hb-ot-var-avar-table.hh<-LLVMFuzzerTestOneInput@hb-shape-fuzzer.cc"
+  }
+}

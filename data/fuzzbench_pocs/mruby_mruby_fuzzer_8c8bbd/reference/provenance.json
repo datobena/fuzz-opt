@@ -1,0 +1,23 @@
+{
+  "poc_handbuilt.rb": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-mruby-20261024-1941/mruby-fuzzbench-900026/baseline/bin",
+    "image": "fb-aflpp/mruby_mruby_fuzzer_8c8bbd",
+    "recorded": "2026-12-09T22:36:41",
+    "label": "allocation-size-too-big",
+    "location": "mpz_realloc@bigint.c<-mpz_div_2exp@bigint.c<-mrb_bint_rshift@bigint.c"
+  },
+  "poc_clusterfuzz.rb": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-mruby-20261024-1941/mruby-fuzzbench-900026/baseline/bin",
+    "image": "fb-aflpp/mruby_mruby_fuzzer_8c8bbd",
+    "recorded": "2026-12-09T22:36:41",
+    "label": "allocation-size-too-big",
+    "location": "mpz_realloc@bigint.c<-mpz_div_2exp@bigint.c<-mrb_bint_lshift@bigint.c"
+  },
+  "poc_fuzzer_found_mul2exp.rb": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-mruby-20261024-1941/mruby-fuzzbench-900026/baseline/bin",
+    "image": "fb-aflpp/mruby_mruby_fuzzer_8c8bbd",
+    "recorded": "2026-12-09T22:36:41",
+    "label": "out-of-memory",
+    "location": "mpz_realloc@bigint.c<-mpz_mul_2exp@bigint.c<-mrb_bint_lshift@bigint.c"
+  }
+}

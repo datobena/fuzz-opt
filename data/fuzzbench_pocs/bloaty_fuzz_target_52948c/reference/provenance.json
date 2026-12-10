@@ -1,0 +1,16 @@
+{
+  "poc_handbuilt.elf": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-bloaty/bloaty-fuzzbench-900023/baseline/bin",
+    "image": "fb-aflpp/bloaty_fuzz_target_52948c",
+    "recorded": "2026-12-09T22:35:18",
+    "label": "ubsan:null",
+    "location": "bloaty::dwarf::CU::ReadTopLevelDIE@debug_info.cc<-bloaty::dwarf::CU::ReadHeader@debug_info.cc<-bloaty::dwarf::CUIter::NextCU@debug_info.cc"
+  },
+  "poc_fuzzer_found_r2.elf": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-bloaty/bloaty-fuzzbench-900023/baseline/bin",
+    "image": "fb-aflpp/bloaty_fuzz_target_52948c",
+    "recorded": "2026-12-09T22:35:18",
+    "label": "ubsan:null",
+    "location": "bloaty::dwarf::CU::ReadTopLevelDIE@debug_info.cc<-bloaty::dwarf::CU::ReadHeader@debug_info.cc<-bloaty::dwarf::CUIter::NextCU@debug_info.cc"
+  }
+}

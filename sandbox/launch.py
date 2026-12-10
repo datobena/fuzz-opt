@@ -55,6 +55,15 @@ SKILLS_MOUNT = f"{AGENT_HOME}/.claude/skills"
 # The CLI writes one session JSONL per run under here: every assistant turn,
 # every tool_use and tool_result, and the model that served each turn.
 TRANSCRIPTS_MOUNT = f"{AGENT_HOME}/.claude/projects"
+# The agent's round notes: one file in the CLI's memory dir for the cwd
+# (/work/src -> "-work-src"), inside the per-round transcripts mount, outside the
+# source tree. The prompt names it only in the online per-trial loop with the
+# find-and-remove-docs skill (phase2_setup.round_notes_enabled).
+# phase3_online._carry_forward_agent_memory copies every */memory dir of a
+# trial's previous round into the next round of the SAME trial, so the note
+# reaches the next round's agent and never another trial's.
+ROUND_NOTES_PATH = (
+    f"{TRANSCRIPTS_MOUNT}/{SRC_MOUNT.replace('/', '-')}/memory/round_notes.md")
 HARNESS_MOUNT = f"{WORK_ROOT}/harness"
 
 # Only the variables the optimizer skill actually reads. Anything absent here is
@@ -296,10 +305,15 @@ def build_agent_docker_command(
         # the only record of what the agent actually thought and ran --
         # stdout carries just its closing summary.
         #
-        # Mounted as an EMPTY per-run directory, never the host's
-        # ~/.claude/projects, which holds transcripts from prior runs naming
-        # these very bugs (leak-inventory item 10). Nothing prior is visible
-        # to the agent; only this run's record travels back out.
+        # A per-round directory, never the host's ~/.claude/projects, which
+        # holds transcripts from prior runs naming these very bugs
+        # (leak-inventory item 10). Nothing from other runs or other trials is
+        # visible to the agent. The one thing in it before the round's first
+        # session is the agent's OWN memory dir from the previous round of the
+        # same optimizer (per-trial mode: the same trial), round notes included
+        # (phase3_online._carry_forward_agent_memory); online rounds only. The
+        # host adds nothing of its own there (no gate results); besides that
+        # copy, it only redacts a leaked credential in place (egress.redact_tree).
         cmd += ["-v", f"{transcripts}:{TRANSCRIPTS_MOUNT}"]
     if tuning_all:
         # Online rounds: the unfiltered tuning set, read-only (TUNING_ALL_MOUNT).

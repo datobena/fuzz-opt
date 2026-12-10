@@ -103,6 +103,8 @@ _SANITIZER_PREFIXES = (
 # Generator inputs the debug info can point at through #line directives.
 _GENERATOR_SUFFIXES = frozenset({".l", ".ll", ".lex", ".y", ".yy", ".ypp", ".re",
                                  ".rl", ".gperf", ".lemon", ".peg"})
+# `#line N "path"` in a generated C/C++ file (bison, flex, re2c, gperf ...).
+_LINE_DIRECTIVE_RE = re.compile(rb'^[ \t]*#[ \t]*line[ \t]+\d+[ \t]+"([^"\n]*)"', re.M)
 # Source paths of the sanitizer / coverage runtime compiled into the target.
 _RUNTIME_PATH_MARKERS = ("/compiler-rt/", "compiler-rt/lib/", "afl-compiler-rt",
                          "llvm_mode/", "/instrumentation/afl-")
@@ -677,9 +679,18 @@ class SourceMap:
        The longest such suffix wins.
     """
 
-    def __init__(self, source_root: str | None, tree: str | Path | None = None):
+    def __init__(self, source_root: str | None, tree: str | Path | None = None,
+                 policy: dict | None = None):
         self.source_root = os.path.normpath(source_root) if source_root else None
         self.tree = Path(tree) if tree else None
+        # The host's edit policy for this tree (lib/source_scope.editable_files,
+        # passed as --editable-list): {"editable": [...], "ignored": [...]}. With
+        # it, `ed` is exactly the source-scope guard's verdict; without it (a
+        # standalone run), the tree-only check below.
+        self.policy = policy
+        self.policy_editable = set((policy or {}).get("editable") or ())
+        self.policy_ignored = set((policy or {}).get("ignored") or ())
+        self._generated: dict[str, set[str]] | None = None
         self.files: set[str] = set()
         self.names: set[str] = set()
         if self.tree is not None:
@@ -730,7 +741,147 @@ class SourceMap:
             return False, (f"a {suffix or 'suffix-less'} file, not one of the editable "
                            "types (.c/.cc/.cpp/.cxx/.h/.hh/.hpp/.hxx); fold in the C/C++ "
                            "code that includes or calls it")
-        return True, None
+        if self.policy is None or rel in self.policy_editable:
+            return True, None
+        if rel in self.policy_ignored:
+            return False, ("generated and gitignored: the tree's .gitignore marks it a build "
+                           "output, not upstream source, so it cannot be edited; fold in "
+                           "the upstream C/C++ code that calls it or hands it data")
+        return False, ("protected by the host's edit policy (harness, fuzz support, "
+                       "configuration header or an excluded path); it cannot be edited")
+
+    def generator_row(self, rel: str, function: str | None
+                      ) -> tuple[bool, str, tuple[str, int] | None]:
+        """(editable, note, (generated rel, line) or None) for a row whose debug
+        info points at the generator input ``rel`` (in the tree).
+
+        Looks for an in-tree C/C++ file whose ``#line`` directives name ``rel``
+        and that defines ``function``. When the host's edit policy allows that
+        file, the row moves there and is editable. Without a policy, nothing
+        moves (the tree-only check cannot tell a build output from source).
+        """
+        suffix = os.path.splitext(rel)[1].lower()
+        legacy = (f"generator input ({suffix}): the build turns it into C, so the code "
+                  "cannot be edited here; only .c/.cc/.cpp/.cxx/.h/.hh/.hpp/.hxx files "
+                  "may be edited")
+        if self.policy is None or self.tree is None:
+            return False, legacy, None
+        names = [g for g, paths in sorted(self._generated_index().items())
+                 if any(self._names_generator(d, rel) for d in paths)]
+        if not names:
+            return False, (f"generator input ({suffix}): the C/C++ generated from it is "
+                           "made at build time and is not in your tree, so this code "
+                           "cannot be edited; fold in the C/C++ code that calls it or "
+                           "hands it data"), None
+        base = _base_function_name(function)
+        defining = []
+        for g in names:
+            line = _definition_line(self.tree / g, base) if base else None
+            if line:
+                defining.append((g, line))
+        here = os.path.dirname(rel)
+        defining.sort(key=lambda gl: (gl[0] not in self.policy_editable,
+                                      os.path.dirname(gl[0]) != here, gl[0]))
+        if defining and defining[0][0] in self.policy_editable:
+            g, line = defining[0]
+            return True, (f"debug info points at the generator input {rel}; the function "
+                          f"is defined in {g}, which is in your tree, not gitignored, and "
+                          "editable: edit it there"), (g, line)
+        ignored = [g for g, _ in defining if g in self.policy_ignored] or \
+                  [g for g in names if g in self.policy_ignored]
+        if ignored:
+            return False, (f"generator input ({suffix}): the C/C++ generated from it "
+                           f"({ignored[0]}) is in your tree but gitignored (a build "
+                           "output), so it cannot be edited"), None
+        return False, (f"generator input ({suffix}) with no editable generated file: "
+                       f"{', '.join(g for g, _ in defining) or ', '.join(names[:3])} "
+                       + ("is protected by the host's edit policy" if defining else
+                          "names it but does not define this function")
+                       + "; fold in the C/C++ code that calls it or hands it data"), None
+
+    def _generated_index(self) -> dict[str, set[str]]:
+        """{in-tree C/C++ file: the paths its #line directives name}, built once."""
+        if self._generated is None:
+            idx: dict[str, set[str]] = {}
+            for rel in sorted(self.files):
+                if os.path.splitext(rel)[1].lower() not in EDITABLE_SUFFIXES:
+                    continue
+                try:
+                    data = (self.tree / rel).read_bytes()
+                except OSError:
+                    continue
+                if b"line" not in data:
+                    continue
+                found = {m.group(1).decode("utf-8", "surrogateescape")
+                         for m in _LINE_DIRECTIVE_RE.finditer(data)}
+                if found:
+                    idx[rel] = found
+            self._generated = idx
+        return self._generated
+
+    def _names_generator(self, directive: str, rel: str) -> bool:
+        """Does a #line path name the tree file ``rel``? Absolute: through map().
+        Relative (to wherever the generator ran): its ../-stripped form is ``rel``
+        or a trailing part of it."""
+        if os.path.isabs(directive):
+            return self.map(os.path.normpath(directive)) == rel
+        parts = [p for p in directive.replace("\\", "/").split("/") if p not in ("", ".")]
+        while parts and parts[0] == "..":
+            parts.pop(0)
+        tail = "/".join(parts)
+        return bool(tail) and (rel == tail or rel.endswith("/" + tail))
+
+
+def _base_function_name(function: str | None) -> str | None:
+    """The bare identifier of a symbol: no parameters, namespaces, template
+    arguments or compiler clone suffixes (.constprop.0, .isra.0, .cold ...)."""
+    if not function:
+        return None
+    name = function.split("(", 1)[0].strip()
+    while name.endswith(">") and "<" in name:
+        name = name[:name.rindex("<")]
+    name = name.rsplit("::", 1)[-1].split(".", 1)[0].strip()
+    return name if re.fullmatch(r"[A-Za-z_$][\w$]*", name) else None
+
+
+def _definition_line(path: Path, name: str) -> int | None:
+    """1-based line where ``path`` DEFINES the function ``name``: the name, then a
+    balanced parameter list, then (past whitespace and comments) ``{``. Calls,
+    member calls and macro definitions do not count."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    n = len(data)
+    for m in re.finditer(rb"(?<![\w.>$])" + re.escape(name.encode()) + rb"\s*\(", data):
+        bol = data.rfind(b"\n", 0, m.start()) + 1
+        if data[bol:m.start()].lstrip().startswith(b"#"):
+            continue                                    # preprocessor line
+        i, depth = m.end() - 1, 0
+        while i < n:
+            c = data[i]
+            if c == 0x28:
+                depth += 1
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        j = i + 1
+        while j < n:
+            if data[j] in b" \t\r\n":
+                j += 1
+            elif data.startswith(b"/*", j):
+                k = data.find(b"*/", j + 2)
+                j = n if k < 0 else k + 2
+            elif data.startswith(b"//", j):
+                k = data.find(b"\n", j)
+                j = n if k < 0 else k + 1
+            else:
+                break
+        if j < n and data[j] == 0x7B:
+            return data.count(b"\n", 0, m.start()) + 1
+    return None
 
 
 class Classifier:
@@ -855,7 +1006,8 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
                         source_tree: str | Path | None = None,
                         host_out_dir: str | Path | None = None,
                         expected_samples: int | None = None,
-                        keep_comm: str | None = None) -> dict:
+                        keep_comm: str | None = None,
+                        editable_list: str | Path | dict | None = None) -> dict:
     """Build hotspots.json + hotspots.txt in ``out_dir``; return the JSON dict.
 
     ``perf_script``: ``perf script -F comm,pid,period,ip,sym,symoff,dso,dsoff``
@@ -868,6 +1020,10 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
     ``expected_samples``: perf report's sample count, cross-checked against the
     whole dump. ``keep_comm``: build the table from that process name's samples
     only (read_chains); the rest are reported as ``other_comm_samples``.
+    ``editable_list``: the host's edit policy for ``source_tree`` (a JSON file
+    or dict from lib/source_scope.editable_files); with it the ``ed`` column is
+    exactly what the source-scope guard accepts, and a generator-input row moves
+    to the editable generated file that defines the function.
     Raises HotspotError.
     """
     t0 = time.monotonic()
@@ -951,7 +1107,13 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
     if not source_root:
         source_root = next((infer_source_root(h) for h in sorted(harness_files)
                             if infer_source_root(h)), None)
-    smap = SourceMap(source_root, source_tree)
+    policy = editable_list
+    if editable_list is not None and not isinstance(editable_list, dict):
+        try:
+            policy = json.loads(Path(editable_list).read_text())
+        except (OSError, ValueError) as e:
+            raise HotspotError(f"cannot read the editable list {editable_list}: {e}") from e
+    smap = SourceMap(source_root, source_tree, policy=policy)
     clf = Classifier(smap, harness_files)
 
     fid_class: list[str] = []
@@ -1010,6 +1172,14 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
         func, path, line = fid_src[fid]
         rel = fid_rel[fid]
         editable, note = smap.editable(rel) if rel is not None else (None, None)
+        generated_from = None
+        if (rel is not None and rel in smap.files
+                and os.path.splitext(rel)[1].lower() in _GENERATOR_SUFFIXES):
+            editable, note, moved = smap.generator_row(
+                rel, func if func and func != "??" else name)
+            if moved is not None:
+                generated_from = {"rel_path": rel, "line": line}
+                rel, line = moved
         row = {
             "function": name,
             "debug_name": func if func and func != "??" else None,
@@ -1018,6 +1188,7 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
             "line": line,
             "editable": editable,
             "edit_note": note,
+            "generated_from": generated_from,
             "dso": dso,
             "addr": f"0x{start:x}" if start is not None else None,
             "samples": r["samples"],
@@ -1055,6 +1226,10 @@ def build_hotspot_table(*, perf_script: str | Path, binary: str | Path,
         "build_dsos": timings["build_dsos"],
         "source_root": smap.source_root,
         "editable_tree_known": smap.tree is not None,
+        # What `editable` was judged by: the host's edit policy (the guard's own
+        # verdict), or the tree alone (standalone run without --editable-list).
+        "editable_basis": (None if smap.tree is None else
+                           "host edit policy" if smap.policy is not None else "tree only"),
         "harness_files": sorted(harness_files),
         "weight": "period (perf report convention); raw sample counts alongside",
         "totals": {
@@ -1130,10 +1305,13 @@ def render_text(result: dict, max_rows: int = TXT_MIN_ROWS) -> str:
              "third-party code compiled into the binary, called directly.")
     L.append("# alloc   = under malloc/free/realloc/new/delete or ASan allocator "
              "internals. incl% = this function anywhere on the chain (once).")
-    L.append("# ed      = y: the row's file is in your editable tree and of an editable "
-             "type; n: it is generated at build time (an")
-    L.append("#           amalgamation), a generator input (.l/.y) or a non-editable type "
-             "(.inc) -- see hotspots.json edit_note; ?: unknown.")
+    L.append("# ed      = y: the row's file is one you may edit (C/C++ in your tree, not "
+             "gitignored); a generator-input row (.y/.l) then")
+    L.append("#           names the checked-in generated file that defines it. n: generated "
+             "at build time (amalgamation), gitignored (a build")
+    L.append("#           output), a generator input with no editable generated file, a "
+             "non-editable type (.inc) or protected -- see")
+    L.append("#           hotspots.json edit_note; ?: unknown.")
     L.append("# Inlined functions are reported under the non-inlined function that "
              "contains them. file:line is tree-relative when it maps.")
     L.append("#")
@@ -1172,13 +1350,15 @@ def main() -> int:
     ap.add_argument("--host-out-dir", default=None)
     ap.add_argument("--harness", action="append", default=[])
     ap.add_argument("--expected-samples", type=int, default=None)
+    ap.add_argument("--editable-list", default=None)
     a = ap.parse_args()
     res = build_hotspot_table(perf_script=a.perf_script, binary=a.binary,
                               fuzz_target=a.fuzz_target, out_dir=a.out_dir,
                               source_root=a.source_root, harness_paths=a.harness,
                               ip_script=a.ip_script, source_tree=a.source_tree,
                               host_out_dir=a.host_out_dir,
-                              expected_samples=a.expected_samples)
+                              expected_samples=a.expected_samples,
+                              editable_list=a.editable_list)
     print(json.dumps({"totals": res["totals"], "timings": res["timings"]}, indent=1))
     return 0
 

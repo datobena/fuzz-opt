@@ -47,7 +47,7 @@ def test_same_frames_different_addresses_are_one_key():
     b = asan("heap-buffer-overflow", FR, addr="0x6030000000f4", pc="0x55aa10")
     assert a != b
     assert tu.dedupe_key(a) == tu.dedupe_key(b) == (
-        "heap-buffer-overflow", ("parse_header", "read_chunk", "decode_image"))
+        "parse_header@x.c", "read_chunk@x.c", "decode_image@x.c")
 
 
 def test_a_different_third_frame_is_a_second_key():
@@ -58,35 +58,40 @@ def test_a_different_third_frame_is_a_second_key():
 
 def test_runtime_and_fold_frames_never_enter_the_key():
     k = tu.dedupe_key(asan("heap-use-after-free", ["fold_fast_path", "parse_header", "read_chunk", "decode_image"]))
-    assert k == ("heap-use-after-free", ("parse_header", "read_chunk", "decode_image"))
+    assert k == ("parse_header@x.c", "read_chunk@x.c", "decode_image@x.c")
 
 
 def test_frames_come_from_the_crash_stack_only():
     k = tu.dedupe_key(asan("heap-buffer-overflow", ["only_frame"]))
-    assert k == ("heap-buffer-overflow", ("only_frame",))
+    assert k == ("only_frame@x.c",)
 
 
-def test_kind_aliases_match_the_dedup_pipeline():
-    assert tu.dedupe_key(asan("use-after-poison", FR))[0] == "heap-use-after-free"
+def test_the_label_never_enters_the_key():
+    """A fold that moves a buffer to the stack or into a pool relabels a bug."""
+    keys = {tu.dedupe_key(asan(k, FR)) for k in
+            ("heap-buffer-overflow", "use-after-poison", "stack-buffer-overflow", "unknown-crash")}
+    assert len(keys) == 1
+    assert tu.report_label(asan("use-after-poison", FR)) == "use-after-poison"
 
 
 def test_no_parsable_report_is_unclassified():
-    assert tu.dedupe_key("") == ("unclassified", ())
-    assert tu.dedupe_key(None) == ("unclassified", ())
-    assert tu.dedupe_key("Segmentation fault (core dumped)\n") == ("unclassified", ())
+    assert tu.dedupe_key("") == tu.UNCLASSIFIED
+    assert tu.dedupe_key(None) == tu.UNCLASSIFIED
+    assert tu.dedupe_key("Segmentation fault (core dumped)\n") == tu.UNCLASSIFIED
 
 
 def test_assert_abort_keys_on_the_frames_below_libc():
     blob = Path(__file__).parent.joinpath("fixtures/sanitizer/assert_handle_abort.txt").read_text()
-    assert tu.dedupe_key(blob) == ("ABRT", ("main",))
+    assert tu.dedupe_key(blob) == ("main@as.c",)
+    assert tu.report_label(blob) == "ABRT"
 
 
 def test_ubsan_without_a_stack_keys_on_its_location():
     blob = ("/src/p/x.c:7:12: runtime error: signed integer overflow: 2147483647 + 1 "
             "cannot be represented in type 'int'\n"
             "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /src/p/x.c:7:12\n")
-    kind, frames = tu.dedupe_key(blob)
-    assert kind.startswith("ubsan:") and frames == ("/src/p/x.c:7",)
+    assert tu.dedupe_key(blob) == ("x.c:7",)
+    assert tu.report_label(blob) == "ubsan:signed-integer-overflow"
 
 
 def test_msan_warning_is_classified():
@@ -94,7 +99,8 @@ def test_msan_warning_is_classified():
             "    #0 0x4d8 in parse_header /src/p/x.c:3:1\n"
             "    #1 0x4d9 in LLVMFuzzerTestOneInput /src/p/f.c:9:2\n\n"
             "SUMMARY: MemorySanitizer: use-of-uninitialized-value /src/p/x.c:3:1 in parse_header\n")
-    assert tu.dedupe_key(blob) == ("use-of-uninitialized-value", ("parse_header", "LLVMFuzzerTestOneInput"))
+    assert tu.dedupe_key(blob) == ("parse_header@x.c", "LLVMFuzzerTestOneInput@f.c")
+    assert tu.report_label(blob) == "use-of-uninitialized-value"
 
 
 # --------------------------------------------------------------------------- #
@@ -189,9 +195,9 @@ def run():
 def test_summarize_splits_every_outcome():
     r = run()
     assert set(by_sig(r["distinct"])) == {
-        "heap-buffer-overflow:parse_header<-read_chunk<-decode_image",
-        "heap-buffer-overflow:parse_header<-read_chunk<-decode_text"}
-    assert [x["signature"] for x in r["optimizer_induced"]] == ["SEGV:walk_tree<-visit"]
+        "parse_header@x.c<-read_chunk@x.c<-decode_image@x.c",
+        "parse_header@x.c<-read_chunk@x.c<-decode_text@x.c"}
+    assert [x["signature"] for x in r["optimizer_induced"]] == ["walk_tree@x.c<-visit@x.c"]
     assert r["optimizer_induced"][0]["reproduces_on_pristine"] is False
     assert {u["path"]: u["reason"] for u in r["unverified"]} == {
         "/r/opt/t2/d1": "infra", "/r/base/t1/u1": "unclassified"}
@@ -205,9 +211,10 @@ def by_path(items):
 
 
 def test_summarize_reports_first_seen_trials_tries_and_earliest_path_per_key():
-    a = by_sig(run()["distinct"])["heap-buffer-overflow:parse_header<-read_chunk<-decode_image"]
+    a = by_sig(run()["distinct"])["parse_header@x.c<-read_chunk@x.c<-decode_image@x.c"]
     assert a["kind"] == "heap-buffer-overflow"
-    assert a["key"] == ["heap-buffer-overflow", ["parse_header", "read_chunk", "decode_image"]]
+    assert a["labels"] == {"heap-buffer-overflow": 3}
+    assert a["key"] == ["parse_header@x.c", "read_chunk@x.c", "decode_image@x.c"]
     assert a["first_seen_s"] == {"baseline": 300.0, "optimized": 120.0}
     assert a["trials"] == {"baseline": ["trial_00"], "optimized": ["trial_01", "trial_02"]}
     assert a["earliest_path"] == "/r/opt/t1/a1" and a["earliest_iter"] == "iter_02"
@@ -227,7 +234,7 @@ def test_summarize_counts_per_arm_exclude_everything_not_distinct():
 
 def test_only_optimized_found_is_reproducing_keys_the_baseline_never_found():
     assert [x["signature"] for x in run()["only_optimized_found"]] == [
-        "heap-buffer-overflow:parse_header<-read_chunk<-decode_text"]
+        "parse_header@x.c<-read_chunk@x.c<-decode_text@x.c"]
 
 
 def test_every_artifact_is_replayed_on_pristine_and_control_only_when_clean():
@@ -257,6 +264,51 @@ def test_probe_A_inlining_on_the_folded_binary_cannot_make_a_headline():
     assert r["distinct"][0]["trials"] == {"baseline": ["trial_00"], "optimized": ["trial_00"]}
 
 
+def test_relabelled_crashes_at_one_location_are_one_distinct_key():
+    """heap-buffer-overflow on one input, use-after-poison on another (AFL++'s
+    poisoned input buffer), stack-buffer-overflow after a fold: one bug."""
+    recs = [rec("baseline", "trial_00", 1.0, "/a"), rec("baseline", "trial_01", 2.0, "/b"),
+            rec("optimized", "trial_00", 3.0, "/c", "iter_00")]
+    reps = {"/a": asan("heap-buffer-overflow", FR), "/b": asan("use-after-poison", FR),
+            "/c": asan("stack-buffer-overflow", FR)}
+    r = tu.summarize(recs, replay=lambda p: [crash(reps[p])])
+    assert r["counts"]["distinct"] == 1
+    assert r["distinct"][0]["labels"] == {"heap-buffer-overflow": 1, "stack-buffer-overflow": 1,
+                                          "use-after-poison": 1}
+    # same label, different location: two keys
+    reps["/b"] = asan("heap-buffer-overflow", ["walk_tree", "visit", "LLVMFuzzerTestOneInput"])
+    assert tu.summarize(recs, replay=lambda p: [crash(reps[p])])["counts"]["distinct"] == 2
+
+
+def test_a_crash_in_a_fold_helper_stays_optimizer_induced():
+    """Control crash on the folded binary reads [fold_parse_fast, read_chunk,
+    decode_image] where pristine reads [parse_header, read_chunk, ...]. The
+    helper may be the fold's own bug, and this input never crashes pristine:
+    no fold shift here, so it is not refiled as a flaky trigger."""
+    recs = [rec("baseline", "trial_00", 1.0, "/b"), rec("optimized", "trial_00", 2.0, "/o", "iter_01")]
+    pristine = {"/b": [crash(A)], "/o": CLEAN3}
+    folded = asan("use-after-poison", ["fold_parse_fast", "read_chunk", "decode_image",
+                                       "LLVMFuzzerTestOneInput"])
+    r = tu.summarize(recs, replay=lambda p: pristine[p], control=lambda x: [crash(folded)])
+    assert [d["signature"] for d in r["optimizer_induced"]] == [
+        "read_chunk@x.c<-decode_image@x.c<-LLVMFuzzerTestOneInput@x.c"]
+    assert r["non_reproducing"] == []
+    # a fold_ WRAPPER above the original crash function is the known bug
+    wrapped = asan("use-after-poison", ["fold_fast"] + FR)
+    r = tu.summarize(recs, replay=lambda p: pristine[p], control=lambda x: [crash(wrapped)])
+    assert r["optimizer_induced"] == [] and [x["path"] for x in r["non_reproducing"]] == ["/o"]
+
+
+def test_a_frameless_report_is_unverified_not_one_lumped_key():
+    unsym = ("==1==ERROR: AddressSanitizer: SEGV on unknown address 0x0\n"
+             "    #0 0x4d0  (/out/fuzzer+0x4d0)\n    #1 0x4d1  (/out/fuzzer+0x4d1)\n")
+    assert tu.classify_run(unsym, 1)["status"] == "unparsed"
+    recs = [rec("baseline", "trial_00", 1.0, "/a"), rec("baseline", "trial_01", 2.0, "/b")]
+    r = tu.summarize(recs, replay=lambda p: [tu.classify_run(unsym, 1)] * 3)
+    assert r["counts"]["distinct"] == 0
+    assert sorted(u["path"] for u in r["unclassified"]) == ["/a", "/b"]
+
+
 def test_probe_B_missing_library_on_pristine_is_unverified():
     r = tu.summarize([rec("optimized", "trial_00", 1.0, "/o")],
                      replay=lambda p: [tu.classify_run("error while loading shared libraries", 127)] * 3,
@@ -282,7 +334,7 @@ def test_probe_D_induced_needs_a_control_crash_and_a_key_unseen_on_pristine():
     ctl = {"/o1": [crash(A2)], "/o2": [crash(C)], "/o3": CLEAN3,
            "/o4": [{"status": "infra", "error": "docker exit 125"}]}
     r = tu.summarize(recs, replay=lambda p: pristine[p], control=lambda x: ctl[x["path"]])
-    assert [d["signature"] for d in r["optimizer_induced"]] == ["SEGV:walk_tree<-visit"]
+    assert [d["signature"] for d in r["optimizer_induced"]] == ["walk_tree@x.c<-visit@x.c"]
     assert sorted(x["path"] for x in r["non_reproducing"]) == ["/o1", "/o3"]
     assert [x["path"] for x in r["unverified"]] == ["/o4"]
     assert by_path(r["unverified"])["/o4"]["stage"] == "control"
@@ -297,9 +349,9 @@ def test_a_baseline_artifact_is_never_optimizer_induced():
 
 def test_found_key_is_kept_as_provenance():
     arts = by_path(run()["artifacts"])
-    assert arts["/r/opt/t0/c1"]["found_key"] == ["SEGV", ["walk_tree", "visit"]]
+    assert arts["/r/opt/t0/c1"]["found_key"] == ["walk_tree@x.c", "visit@x.c"]
     assert arts["/r/opt/t0/c1"]["verdict"] == "optimizer_induced"
-    assert arts["/r/opt/t1/a1"]["pristine_key"][0] == "heap-buffer-overflow"
+    assert arts["/r/opt/t1/a1"]["pristine_key"][0] == "parse_header@x.c"
     assert arts["/r/opt/t1/a1"]["iter"] == "iter_02"
 
 
@@ -419,7 +471,7 @@ def test_a_pre_swap_optimized_crash_that_crashes_on_a_later_pristine_try_is_dist
     r = tu.summarize([rec("optimized", "trial_00", 5.0, "/o", "iter_00")],
                      replay=lambda p: [CLEAN, CLEAN, crash(C)], control=_no_control)
     (d,) = r["distinct"]
-    assert d["signature"] == "SEGV:walk_tree<-visit" and (d["pristine_tries"], d["pristine_hits"]) == (3, 1)
+    assert d["signature"] == "walk_tree@x.c<-visit@x.c" and (d["pristine_tries"], d["pristine_hits"]) == (3, 1)
     assert r["optimizer_induced"] == []
 
 

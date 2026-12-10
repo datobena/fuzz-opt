@@ -195,6 +195,44 @@ def test_retry_prompt_includes_directives():
     assert "LEDGER-AVOID: bar" in p
 
 
+# --- the round notes file the prompt names reaches the next round of THIS trial ---
+def test_round_notes_carry_to_next_round_of_same_trial_only(tmp_path):
+    from pathlib import Path, PurePosixPath
+    from sandbox import launch
+    # Host side of the container path: <iter>/sandbox/transcripts is mounted at
+    # TRANSCRIPTS_MOUNT (sandbox/session.py, launch.build_agent_docker_command).
+    rel = PurePosixPath(launch.ROUND_NOTES_PATH).relative_to(launch.TRANSCRIPTS_MOUNT)
+
+    def notes(trial_dir, iter_n):
+        return Path(trial_dir) / f"iter_{iter_n:02d}" / "sandbox" / "transcripts" / rel
+
+    trial_a, trial_b = tmp_path / "trial_01", tmp_path / "trial_02"
+    # trial_b's notes are the most recent anywhere (its iter_02), and each of its
+    # rounds has a second memory file: none of it may ever reach trial_a.
+    for n, text in ((1, "B-ROUND-1\n"), (2, "B-ROUND-2\n")):
+        notes(trial_b, n).parent.mkdir(parents=True)
+        notes(trial_b, n).write_text(text)
+        (notes(trial_b, n).parent / "other.md").write_text(f"B-OTHER-{n}\n")
+
+    def everything_in(d):
+        return "".join(f.read_text() for f in Path(d).rglob("*") if f.is_file())
+
+    # trial_a has no notes of its own: it gets nothing, not trial_b's.
+    assert phase3_online._carry_forward_agent_memory(str(trial_a), 3) is False
+    assert not (trial_a / "iter_03").exists()
+
+    notes(trial_a, 1).parent.mkdir(parents=True)
+    notes(trial_a, 1).write_text("## Round 1\n- fold_x: kept, 1.04x\n")
+    # iter_02 never ran an agent (no sandbox dir): iter_03 still gets round 1's notes.
+    assert phase3_online._carry_forward_agent_memory(str(trial_a), 3) is True
+    assert notes(trial_a, 3).read_text() == "## Round 1\n- fold_x: kept, 1.04x\n"
+    assert "B-" not in everything_in(trial_a)
+    # trial_b's own carry gets its own latest round, never trial_a's.
+    assert phase3_online._carry_forward_agent_memory(str(trial_b), 3) is True
+    assert notes(trial_b, 3).read_text() == "B-ROUND-2\n"
+    assert "fold_x" not in everything_in(trial_b)
+
+
 # --- relaunch_preserving_corpus must NOT wipe the accumulated corpus ---
 def test_relaunch_preserving_corpus_keeps_corpus(monkeypatch, tmp_path):
     from pathlib import Path
@@ -1444,6 +1482,223 @@ def test_prebuild_failure_ends_the_round_without_an_agent(monkeypatch, tmp_path,
     assert ctx.previous_best_bin == str(tmp_path / "iter_00_bin")
 
 
+def test_asan_refused_round_has_its_own_outcome_and_is_never_gated(monkeypatch, tmp_path):
+    """The host refused the round's candidate because it turns AddressSanitizer
+    off (phase2 wrote ASAN_REFUSAL_REPORT): never built, so nothing downstream
+    runs, and the round says why -- not build-failed. A rule break, so not
+    evidence about the target."""
+    monkeypatch.setattr(phase3_online.config, "ONLINE_FIXED_MUTATION_CORPUS", True)
+    rc = {k: 1 for k in ("harvested", "checked_count", "crashers_removed",
+                         "tuning_count", "units_per_s", "budget_secs", "smoke_count")}
+    rc.update(tuning=str(tmp_path / "tuning"), smoke=str(tmp_path / "smoke"),
+              checked=str(tmp_path / "checked"), gate=str(tmp_path / "gate"))
+    monkeypatch.setattr(phase3_online, "prepare_round_corpus", lambda **k: rc)
+    monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {"K": "v"})
+    monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
+    # A spy, not a stub: the real carry runs, and the order of calls is kept.
+    calls = []
+    real_carry = phase3_online._carry_forward_agent_memory
+
+    def carry_spy(online_dir, iter_n):
+        calls.append(("carry", online_dir, iter_n))
+        return real_carry(online_dir, iter_n)
+    monkeypatch.setattr(phase3_online, "_carry_forward_agent_memory", carry_spy)
+    monkeypatch.setattr(phase3_online, "_write_cpu_cost_summary", lambda ctx: None)
+    monkeypatch.setattr(phase2_setup, "optimizer_provenance", lambda: {"model": "m"})
+    for name in ("run_replay_speedup", "verify_poc_crash", "_reject_if_optimization_removed_bug"):
+        monkeypatch.setattr(phase2_setup, name,
+                            lambda *a, _n=name, **k: pytest.fail(f"{_n} must not run"))
+    monkeypatch.setattr(phase3_online, "_gate_crash_check",
+                        lambda *a, **k: pytest.fail("crash check must not run"))
+    reverted = []
+    monkeypatch.setattr(phase3_online, "apply_round_outcome",
+                        lambda accepted, **k: reverted.append(accepted)
+                        or k["previous_best_bin"])
+
+    def refused(source_tree, target, diff_dir, **k):
+        calls.append(("optimize_and_build",))
+        os.makedirs(diff_dir, exist_ok=True)
+        Path(diff_dir, "agent_attempt_0.txt").write_text("[ok] True\nfolded\n")
+        Path(diff_dir, "optimization.diff").write_text("diff --git a/x.c b/x.c\n")
+        Path(diff_dir, phase2_setup.ASAN_REFUSAL_REPORT).write_text(json.dumps(
+            {"ok": False, "stage": "asan_disabled",
+             "findings": ['x.c:3: no_sanitize("address") -- no_sanitize names "address"']}))
+        return False
+    monkeypatch.setattr(phase2_setup, "optimize_and_build", refused)
+
+    ctx = _prebuild_round_ctx(tmp_path)
+    ctx.poc_path = str(tmp_path / "poc")
+    result = phase3_online.run_round(ctx, phase3_online.OnlineState(), 3)
+
+    # The agent memory is carried in once, for this trial and round, before the
+    # round's agent sessions (optimize_and_build) start.
+    assert calls == [("carry", ctx.online_dir, 3), ("optimize_and_build",)]
+    assert result == (False, None, False)         # rejected, not evidence
+    assert reverted == [False]
+    iter_dir = tmp_path / "trial_02" / "iter_03"
+    prov = json.loads((iter_dir / "round_provenance.json").read_text())
+    assert prov["outcome"] == phase3_online.ASAN_DISABLED_OUTCOME == "rejected-asan-disabled"
+    assert prov["built"] is False and prov["speedup"] is None
+    assert prov["poc_reproduces"] == "unchecked"
+    ledger = json.loads((tmp_path / "trial_02" / "ledger.json").read_text())
+    assert ledger[-1]["outcome"] == "rejected-asan-disabled"
+    meta = json.loads((iter_dir / "setup_metadata.json").read_text())
+    assert meta["failure"]["stage"] == "asan_disabled"
+
+
+def _notes_round(monkeypatch, tmp_path, *, skill, per_trial=True, write=None,
+                 kept=False):
+    """run_round up to its provenance record, the agent replaced by ``write``
+    (called with the round's notes file path; None = the agent leaves it alone).
+    Iter 2's notes exist, so they are carried into iter 3. ``kept``: the build
+    succeeds and every gate passes (else the diff does not compile). Returns
+    (result, provenance, optimize_and_build kwargs)."""
+    from pathlib import PurePosixPath
+    from sandbox import launch
+    monkeypatch.setattr(phase3_online.config, "ONLINE_FIXED_MUTATION_CORPUS", True)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_SANDBOX", True)
+    monkeypatch.setattr(phase2_setup.config, "PHASE2_OPTIMIZER_SKILL", skill)
+    rc = {k: 1 for k in ("harvested", "checked_count", "crashers_removed",
+                         "tuning_count", "units_per_s", "budget_secs", "smoke_count")}
+    rc.update(tuning=str(tmp_path / "tuning"), smoke=str(tmp_path / "smoke"),
+              checked=str(tmp_path / "checked"), gate=str(tmp_path / "gate"))
+    monkeypatch.setattr(phase3_online, "prepare_round_corpus", lambda **k: rc)
+    monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {"K": "v"})
+    monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
+    monkeypatch.setattr(phase3_online, "_write_cpu_cost_summary", lambda ctx: None)
+    monkeypatch.setattr(phase2_setup, "optimizer_provenance", lambda: {"model": "m"})
+    if kept:
+        monkeypatch.setattr(phase2_setup, "_reject_if_optimization_removed_bug",
+                            lambda **k: (True, None))
+        monkeypatch.setattr(phase3_online, "_gate_crash_check", lambda *a, **k: ({}, None))
+        monkeypatch.setattr(phase2_setup, "run_replay_speedup",
+                            lambda **k: {"replay_speedup": 1.2})
+        monkeypatch.setattr(phase2_setup, "_reject_if_no_replay_speedup",
+                            lambda **k: (True, None))
+        monkeypatch.setattr(phase3_online, "_write_cumulative_diff", lambda ctx, d: None)
+    else:
+        for name in ("run_replay_speedup", "_reject_if_optimization_removed_bug"):
+            monkeypatch.setattr(phase2_setup, name,
+                                lambda *a, _n=name, **k: pytest.fail(f"{_n} must not run"))
+        monkeypatch.setattr(phase3_online, "_gate_crash_check",
+                            lambda *a, **k: pytest.fail("crash check must not run"))
+    monkeypatch.setattr(phase2_setup, "verify_poc_crash",
+                        lambda *a, **k: pytest.fail("verify_poc_crash must not run"))
+    monkeypatch.setattr(phase3_online, "apply_round_outcome",
+                        lambda accepted, **k: k["previous_best_bin"])
+    ctx = _prebuild_round_ctx(tmp_path)
+    if not per_trial:
+        # Legacy shared-optimizer loop: no owned trial, a pooled harvest.
+        ctx.trial, ctx.online_trials = None, []
+        monkeypatch.setattr(phase3_online, "request_mutation_dump", lambda dirs: dirs)
+        monkeypatch.setattr(phase3_online, "collect_round_mutations",
+                            lambda ready, harvest_dir, **k: 5)
+    rel = PurePosixPath(launch.ROUND_NOTES_PATH).relative_to(launch.TRANSCRIPTS_MOUNT)
+    prev = Path(ctx.online_dir) / "iter_02" / "sandbox" / "transcripts" / rel
+    prev.parent.mkdir(parents=True)
+    prev.write_text("## Round 2\n- fold_x: kept, 1.04x\n")
+    cur = Path(ctx.online_dir) / "iter_03" / "sandbox" / "transcripts" / rel
+    seen = {}
+
+    def agent_round(source_tree, target, diff_dir, **k):
+        seen.update(k)
+        seen["carried_in"] = cur.read_text() if cur.exists() else None
+        os.makedirs(diff_dir, exist_ok=True)
+        Path(diff_dir, "agent_attempt_0.txt").write_text("[ok] True\nfolded\n")
+        Path(diff_dir, "optimization.diff").write_text("diff --git a/x.c b/x.c\n")
+        if write:
+            write(cur)
+        return kept                                # False: did not compile
+    monkeypatch.setattr(phase2_setup, "optimize_and_build", agent_round)
+    result = phase3_online.run_round(ctx, phase3_online.OnlineState(), 3)
+    prov = json.loads((Path(ctx.online_dir) / "iter_03" / "round_provenance.json")
+                      .read_text())
+    return result, prov, seen
+
+
+def _append_round_3(path):
+    path.write_text("## Round 3\n- fold_y: reverted\n" + path.read_text())
+
+
+def test_per_trial_round_with_the_notes_skill_records_updated_notes(
+        monkeypatch, tmp_path, caplog):
+    import logging
+    with caplog.at_level(logging.INFO, logger=phase3_online.logger.name):
+        result, prov, seen = _notes_round(monkeypatch, tmp_path,
+                                          skill="find-and-remove-docs",
+                                          write=_append_round_3)
+    assert seen["per_trial_online"] is True
+    assert seen["round_n"] == 3              # names the notes section to head
+    assert seen["carried_in"] == "## Round 2\n- fold_x: kept, 1.04x\n"
+    size = len("## Round 3\n- fold_y: reverted\n## Round 2\n- fold_x: kept, 1.04x\n")
+    assert prov["round_notes"] == {"present": True, "updated": True, "bytes": size}
+    assert any(r.levelno == logging.INFO and "round notes updated" in r.getMessage()
+               for r in caplog.records)
+    assert prov["outcome"] == "build-failed" and result == (False, None, True)
+
+
+@pytest.mark.parametrize("write", [None, "delete"])
+@pytest.mark.parametrize("kept", [False, True])
+def test_notes_not_updated_is_a_warning_and_never_changes_the_round(
+        monkeypatch, tmp_path, caplog, write, kept):
+    """Untouched since the carry (or gone): updated False and one WARNING; the
+    round's outcome and return are exactly those of a round that updated them,
+    whether the round is kept or its build failed."""
+    import logging
+    with caplog.at_level(logging.INFO, logger=phase3_online.logger.name):
+        result, prov, _ = _notes_round(
+            monkeypatch, tmp_path, skill="find-and-remove-docs", kept=kept,
+            write=(lambda p: p.unlink()) if write else None)
+    carried = len("## Round 2\n- fold_x: kept, 1.04x\n")
+    assert prov["round_notes"] == ({"present": False, "updated": False, "bytes": 0}
+                                   if write else
+                                   {"present": True, "updated": False, "bytes": carried})
+    warns = [r for r in caplog.records if "round notes NOT updated" in r.getMessage()]
+    assert len(warns) == 1 and warns[0].levelno == logging.WARNING
+    result_updated, prov_updated, _ = _notes_round(
+        monkeypatch, tmp_path / "u", skill="find-and-remove-docs", kept=kept,
+        write=_append_round_3)
+    assert prov_updated["round_notes"]["updated"] is True
+    assert prov["outcome"] == prov_updated["outcome"] == ("kept" if kept else "build-failed")
+    assert prov["speedup"] == prov_updated["speedup"]
+    assert result[0] == result_updated[0] == kept
+    assert result[2:] == result_updated[2:] == (True,)
+
+
+@pytest.mark.parametrize("skill,per_trial", [
+    ("profile-once-fuzz-folds", True),     # old skill
+    ("find-and-remove-docs", False),       # legacy shared-optimizer loop
+])
+def test_no_notes_check_without_the_notes_skill_in_the_per_trial_loop(
+        monkeypatch, tmp_path, caplog, skill, per_trial):
+    import logging
+    with caplog.at_level(logging.INFO, logger=phase3_online.logger.name):
+        _, prov, seen = _notes_round(monkeypatch, tmp_path, skill=skill,
+                                     per_trial=per_trial)
+    assert seen["per_trial_online"] is per_trial
+    assert seen["round_n"] is None           # passed only with round notes on
+    assert prov["round_notes"] is None
+    assert not any("round notes" in r.getMessage() for r in caplog.records)
+
+
+def test_round_notes_digest_never_follows_a_symlink_or_reads_a_fifo(tmp_path):
+    target = tmp_path / "host_file"
+    target.write_text("host secret")
+    link = tmp_path / "round_notes.md"
+    link.symlink_to(target)
+    assert phase3_online._round_notes_digest(link) is None
+    fifo = tmp_path / "fifo.md"
+    os.mkfifo(fifo)
+    assert phase3_online._round_notes_digest(fifo) is None
+    assert phase3_online._round_notes_digest(tmp_path / "missing.md") is None
+    target.write_bytes(b"abc")
+    assert phase3_online._round_notes_digest(target)[0] == 3
+
+
 def test_prebuild_failed_rounds_never_converge_the_loop():
     """Prebuild failures are infrastructure: a run of them must not end
     optimization (the loop keeps scheduling rounds until the trials end)."""
@@ -2212,3 +2467,119 @@ def test_gate_check_ignores_a_new_crash_where_the_previous_best_timed_out(tmp_pa
     check = json.loads((Path(t.diff_dir) / "crash_check.json").read_text())
     assert check["saved_timeouts"] == ["slow"]
     assert check["timeouts"] == [{"input": "slow", "candidate": "crash", "old": "timeout"}]
+
+
+# ===========================================================================
+# What is built is what is recorded: every build compiles the experiment's
+# pristine tree plus the recorded cumulative diff, and a kept round's
+# cumulative.diff is exactly that diff (a byte comparison, never `git diff`).
+# ===========================================================================
+@pytest.mark.parametrize("per_trial", [True, False])
+def test_each_optimizer_gets_the_never_edited_tree_as_its_pristine(monkeypatch, tmp_path, per_trial):
+    entry = _online_entry(monkeypatch, tmp_path)
+    entry["kind"] = "fuzzbench"
+    monkeypatch.setattr(config, "ONLINE_PER_TRIAL_OPTIMIZER", per_trial)
+    import sandbox.session as s
+    monkeypatch.setattr(s, "resolve_agent_cpus", lambda *a, **k: "0-1")
+    monkeypatch.setattr(phase3_online.cpu_ledger, "set_ledger_path", lambda p: None)
+    monkeypatch.setattr(phase3_online.cpu_ledger, "set_round", lambda **k: None)
+
+    def extract(entry, source_tree_root, baseline_bin_dir, *a, **k):
+        proj = Path(source_tree_root) / "src" / "libxml2"
+        proj.mkdir(parents=True)
+        (proj / "parser.c").write_text("int p;\n")
+        Path(baseline_bin_dir).mkdir(parents=True, exist_ok=True)
+        (Path(baseline_bin_dir) / "xml").write_text("bin")
+        return False, None, None, source_tree_root
+    monkeypatch.setattr(phase3_online, "_extract_online_target", extract)
+    monkeypatch.setattr(phase3_online, "_stage_online_seed_corpus", lambda *a, **k: 1)
+    monkeypatch.setattr(phase3_online, "_preflight_profile", lambda **k: (True, ""))
+    monkeypatch.setattr(phase3_online, "_prepare_fb_ccache_template", lambda **k: {})
+    made = []
+
+    class _Stop(Exception):
+        pass
+
+    real = phase3_online.RoundContext
+
+    def record(**kw):
+        made.append(kw)
+        if len(made) == (2 if per_trial else 1):
+            raise _Stop
+        return real(**kw)
+    monkeypatch.setattr(phase3_online, "RoundContext", record)
+    with pytest.raises(_Stop):
+        phase3_online.run_online(entry, "exp", duration=60)
+    online = Path(phase2_setup.get_experiment_dir("exp", entry)) / "optimized" / "online"
+    for kw in made:
+        pristine = Path(kw["pristine_tree"])
+        assert pristine.name == Path(kw["source_tree"]).name == "libxml2"
+        assert pristine != Path(kw["source_tree"])
+        assert (pristine / "parser.c").read_text() == "int p;\n"
+        if per_trial:
+            assert pristine == online / "source_tree" / "src" / "libxml2"
+        else:   # this mode edits the extracted tree itself, so it keeps a copy
+            assert pristine == online / "pristine_source" / "libxml2"
+
+
+def test_run_round_hands_the_pristine_tree_to_every_build(monkeypatch, tmp_path):
+    ctx = _prebuild_round_ctx(tmp_path)
+    ctx.pristine_tree = str(tmp_path / "pristine")
+    rc = {k: 1 for k in ("harvested", "checked_count", "crashers_removed",
+                         "tuning_count", "units_per_s", "budget_secs", "smoke_count")}
+    rc.update(tuning="tuning", smoke="smoke", gate="gate")
+    monkeypatch.setattr(phase3_online.config, "ONLINE_FIXED_MUTATION_CORPUS", True)
+    monkeypatch.setattr(phase3_online, "prepare_round_corpus", lambda **kw: rc)
+    monkeypatch.setattr(phase3_online, "prework_image_for", lambda e: "img")
+    monkeypatch.setattr(phase3_online, "_crash_scan_rate", lambda d: None)
+    monkeypatch.setattr(phase3_online, "build_round_env", lambda **k: {})
+    monkeypatch.setattr(phase3_online, "_reassert_edit_mtimes", lambda t: None)
+    monkeypatch.setattr(phase3_online, "_carry_forward_agent_memory", lambda *a: False)
+    monkeypatch.setattr(phase3_online, "_write_cpu_cost_summary", lambda c: None)
+    monkeypatch.setattr(phase2_setup, "optimizer_provenance", lambda: {})
+    monkeypatch.setattr(phase3_online, "apply_round_outcome",
+                        lambda ready, **kw: kw["previous_best_bin"])
+    seen = {}
+    monkeypatch.setattr(phase2_setup, "optimize_and_build",
+                        lambda *a, **kw: seen.update(kw) or False)
+    phase3_online.run_round(ctx, phase3_online.OnlineState(), 1)
+    assert seen["pristine_dir"] == str(tmp_path / "pristine")
+
+
+def _cumulative_ctx(tmp_path):
+    pristine = tmp_path / "pristine" / "proj"
+    tree = tmp_path / "trial" / "proj"
+    for t in (pristine, tree):
+        t.mkdir(parents=True)
+        (t / ".gitignore").write_text("gen.c\n")
+        (t / "gen.c").write_text("int g;\n")
+        (t / "a.c").write_text("int a;\n")
+    (tree / "a.c").write_text("int a2;\n")
+    (tree / "gen.c").write_text("int g2;\n")        # gitignored: git diff never saw it
+    ctx = types.SimpleNamespace(pristine_tree=str(pristine), source_tree=str(tree))
+    diff_dir = tmp_path / "diff"
+    diff_dir.mkdir()
+    return ctx, diff_dir
+
+
+def test_kept_rounds_cumulative_diff_is_the_diff_its_binary_was_built_from(tmp_path, caplog):
+    from lib import recorded_tree
+    ctx, diff_dir = _cumulative_ctx(tmp_path)
+    built = recorded_tree.tree_diff(ctx.pristine_tree, ctx.source_tree)
+    (diff_dir / phase2_setup.CANDIDATE_CUMULATIVE_DIFF).write_text(built)
+    phase3_online._write_cumulative_diff(ctx, str(diff_dir))
+    assert (diff_dir / "cumulative.diff").read_text() == built
+    assert "a/gen.c b/gen.c" in built and "a/a.c b/a.c" in built
+    assert "no longer matches" not in caplog.text
+    # The tree moved after the build: the record of the BUILD wins, loudly.
+    Path(ctx.source_tree, "a.c").write_text("int a3;\n")
+    phase3_online._write_cumulative_diff(ctx, str(diff_dir))
+    assert (diff_dir / "cumulative.diff").read_text() == built
+    assert "no longer matches" in caplog.text
+
+
+def test_cumulative_diff_without_a_build_record_is_a_byte_comparison(tmp_path):
+    ctx, diff_dir = _cumulative_ctx(tmp_path)
+    phase3_online._write_cumulative_diff(ctx, str(diff_dir))
+    text = (diff_dir / "cumulative.diff").read_text()
+    assert "a/gen.c b/gen.c" in text and "+int g2;" in text

@@ -53,7 +53,8 @@ def test_dedup_keys_on_baseline_replay(monkeypatch, tmp_path):
         {"own": _assert_out(9857), "base": _assert_out(9852)}))
     r = D.one(("optimized", "trial_08", str(art), 10, "img", "t",
                str(tmp_path / "own"), str(tmp_path / "base"), 1, 1))
-    assert r[5:] == ("assert", ["zend_compile.c:9852"], "assert", ["zend_compile.c:9857"])
+    assert r[5:] == ("assert", ["assert:zend_compile.c:9852"],
+                     "assert", ["assert:zend_compile.c:9857"])
 
 
 def test_dedup_crash_only_on_folded_binary_is_introduced(monkeypatch, tmp_path):
@@ -67,7 +68,7 @@ def test_dedup_crash_only_on_folded_binary_is_introduced(monkeypatch, tmp_path):
                str(tmp_path / "own"), str(tmp_path / "base"), 1, 2))
     assert r[5] is None and r[7] == "heap-buffer-overflow"
     # fold_ frames are the optimizer's own; the nearest real frame is the key.
-    assert r[8][:1] == ["parse_thing"]
+    assert r[8][:1] == ["parse_thing@a.c"]
 
 
 def test_dedup_non_reproducer_skips_baseline(monkeypatch, tmp_path):
@@ -89,7 +90,8 @@ def test_dedup_non_reproducer_skips_baseline(monkeypatch, tmp_path):
 def test_cross_check_identifies_asserts(monkeypatch, tmp_path):
     import cross_check_bugs as X
     monkeypatch.setattr(X.V, "replay", lambda *a, **k: _assert_out(9852))
-    assert X.crashes("img", tmp_path, "t", tmp_path / "a", 1, 1) == "assert:zend_compile.c:9852"
+    c = X.crashes("img", tmp_path, "t", tmp_path / "a", 1, 1)
+    assert (c.where, c.label) == ("assert:zend_compile.c:9852", "assert")
 
 
 def test_deployed_binaries_per_trial(tmp_path):
@@ -172,14 +174,19 @@ def test_line_moved_only():
     assert not X.line_moved_only("assert:zend_compile.c:1200", "assert:zend_compile.c:9852")
     assert not X.line_moved_only("assert:a.c:3", "assert:b.c:3")
     assert not X.line_moved_only("heap-buffer-overflow:f", "heap-buffer-overflow:f")
+    # a UBSan finding without a stack is a bare file:line; a function frame never moves
+    assert X.line_moved_only("zend_ast.c:697", "zend_ast.c:701")
+    assert not X.line_moved_only("f@a.c", "f@a.c")
 
 
 def test_split_signature():
+    import cross_check_bugs as X
     import dedup_crashes as D
-    assert D.split_signature("assert:zend_compile.c:9852") == ("assert", ["zend_compile.c:9852"])
-    assert D.split_signature("ubsan:null:/src/Zend/zend_ast.c:697") == (
-        "ubsan:null", ["/src/Zend/zend_ast.c:697"])
-    assert D.split_signature("SEGV") == ("SEGV", [])
+    assert D.split_signature(X.Crash(("assert:zend_compile.c:9852",), "assert")) == (
+        "assert", ["assert:zend_compile.c:9852"])
+    assert D.split_signature(X.Crash(("zend_ast.c:697",), "ubsan:null:zend_ast.c:697")) == (
+        "ubsan:null:zend_ast.c:697", ["zend_ast.c:697"])
+    assert D.split_signature(X.Crash((), "SEGV")) == ("SEGV", [])
 
 
 def test_dedup_flaky_baseline_keys_on_baseline_signature(monkeypatch, tmp_path):
@@ -192,4 +199,38 @@ def test_dedup_flaky_baseline_keys_on_baseline_signature(monkeypatch, tmp_path):
         {"own": [_assert_out(9857)], "base": ["", _assert_out(9852), ""]}))
     r = D.one(("optimized", "trial_08", str(art), 10, "img", "t",
                str(tmp_path / "own"), str(tmp_path / "base"), 1, 1))
-    assert r[5:7] == ("assert", ["zend_compile.c:9852"])
+    assert r[5:7] == ("assert", ["assert:zend_compile.c:9852"])
+
+
+# --------------------------------------------------------------------------- #
+# location, not label (lib/crash_location)
+# --------------------------------------------------------------------------- #
+def _asan(kind, frames):
+    return (f"==1==ERROR: AddressSanitizer: {kind} on address 0x1\n"
+            + "".join(f"    #{i} 0x{5 + i:x} in {f} /src/p/a.c:{3 + i}\n"
+                      for i, f in enumerate(frames))
+            + "\nfreed by thread T0 here:\n    #0 0x9 in free_site /src/p/z.c:1\n")
+
+
+def test_dedup_keys_relabelled_crashes_on_one_location(monkeypatch, tmp_path):
+    """heap-buffer-overflow vs use-after-poison vs stack-buffer-overflow at the
+    same place: one bug (the old alias table split the first two)."""
+    import dedup_crashes as D
+    keys = set()
+    for kind in ("heap-buffer-overflow", "use-after-poison", "stack-buffer-overflow"):
+        label, frames = D.report_identity(_asan(kind, ["parse_thing", "read_all", "main"]))
+        assert label == kind
+        keys.add(tuple(frames))
+    assert keys == {("parse_thing@a.c", "read_all@a.c", "main@a.c")}
+    _, other = D.report_identity(_asan("heap-buffer-overflow", ["walk", "read_all", "main"]))
+    assert tuple(other) not in keys
+
+
+def test_cross_check_groups_and_compares_by_location():
+    import cross_check_bugs as X
+    a = X.crash_of(_asan("heap-buffer-overflow", ["parse_thing", "read_all"]))
+    b = X.crash_of(_asan("use-after-poison", ["fold_fast", "parse_thing", "read_all"]))
+    c = X.crash_of(_asan("heap-buffer-overflow", ["walk", "read_all"]))
+    assert a.where == b.where == "parse_thing@a.c" and a.label != b.label
+    assert c.where != a.where
+    assert str(b) == "use-after-poison at parse_thing@a.c"

@@ -106,7 +106,7 @@ def test_bug_discovery_curve_uses_experiment_image(tmp_path, monkeypatch):
 
     def fake_trial_bugs(t):
         seen.append(t[3].image)
-        return t[0], t[1], {}
+        return t[0], t[1], {}, {}, {}
     monkeypatch.setattr(B, "trial_bugs", fake_trial_bugs)
     monkeypatch.setattr(sys, "argv", ["x", "--experiment", "exp1", "--project", "mruby"])
     assert B.main() == 0
@@ -130,12 +130,55 @@ def test_retriage_experiment_uses_experiment_image(tmp_path, monkeypatch):
 
     def fake_triage(crashes_dir, **kw):
         seen.append(kw["image"])
+        assert kw["reference"] == ["REF"]
         return []
     monkeypatch.setattr(R.afl_triage, "triage_trial", fake_triage)
+    monkeypatch.setattr(R, "target_reference", lambda *a: (["REF"], "test"))
     monkeypatch.setattr(sys, "argv", ["x", "--experiment", "exp1", "--project", "mruby",
                                       "--reproduce"])
     assert R.main() == 0
     assert seen == ["bench-aflpp/mruby-arvo-900026"]
+
+
+def test_retriage_refuses_without_a_reference(tmp_path, monkeypatch):
+    """No repro.log, no PoC, no stored FuzzBench reference: no label fallback."""
+    import config
+    import retriage_experiment as R
+    exp = tmp_path / "exp1"
+    _cve_dir(exp, image="bench-aflpp/mruby-arvo-900026")
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps([FB_ENTRY]))
+    monkeypatch.setattr(config, "RESULTS_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "MANIFEST_PATH", str(man))
+    monkeypatch.setattr(provenance, "_image_present", lambda i: True)
+    monkeypatch.setattr(R, "target_reference", lambda *a: ([], "none"))
+    monkeypatch.setattr(R.afl_triage, "triage_trial",
+                        lambda *a, **k: pytest.fail("must not triage on a label"))
+    monkeypatch.setattr(sys, "argv", ["x", "--experiment", "exp1", "--project", "mruby",
+                                      "--reproduce"])
+    assert R.main() == 1
+
+
+def test_retriage_reference_order(tmp_path, monkeypatch):
+    """repro.log, else the stored baseline replay, else replay the PoC on
+    baseline/bin and store it, else the FuzzBench stored references."""
+    import retriage_experiment as R
+    d = tmp_path / "k" / "poc"
+    d.mkdir(parents=True)
+    asan = "==1==ERROR: AddressSanitizer: SEGV on unknown address 0x0\n    #0 0x1 in f /a.c:1\n"
+    (d / "poc_input").write_bytes(b"x")
+    monkeypatch.setattr(R.afl_triage, "replay_report", lambda ctx, p: (1, asan))
+    refs, src = R.target_reference(str(tmp_path), "k", {}, "img", "t", 10)
+    assert refs == [asan] and (d / "baseline_replay.log").read_text() == asan
+    monkeypatch.setattr(R.afl_triage, "replay_report",
+                        lambda ctx, p: pytest.fail("stored replay must be reused"))
+    assert R.target_reference(str(tmp_path), "k", {}, "img", "t", 10)[0] == [asan]
+    (d / "repro.log").write_text("REPRO")
+    assert R.target_reference(str(tmp_path), "k", {}, "img", "t", 10)[0] == ["REPRO"]
+    import tools.check_fuzzbench_pocs as C
+    monkeypatch.setattr(C, "stored_references", lambda b: {"poc_a": "A", "poc_b": "B"})
+    refs, _ = R.target_reference(str(tmp_path), "nope", FB_ENTRY, "img", "t", 10)
+    assert refs == ["A", "B"]
 
 
 def test_line_exec_counts_prefers_recorded_image(tmp_path, monkeypatch):

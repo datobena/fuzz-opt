@@ -107,17 +107,22 @@ target's own functions got almost no samples; if the table nevertheless has no r
 `self + san/cov + 3rdp + alloc + libc + kern + other = caused`. Inlined functions appear under the
 non-inlined function that contains them.
 
-The `ed` column says whether you can edit the row's file: `y` — it is in your tree and a
-`.c/.cc/.cpp/.cxx/.h/.hh/.hpp/.hxx` file; `n` — the hot function's code lives in a generated file
-(`hotspots.json` gives the reason in `edit_note`): either a file the build generates that is not in
-your tree (an amalgamation: one generated `.c` concatenated from the project's sources), a generator input
-the debug info points at (a `.l`/`.y`/`.re` scanner or parser), or a checked-in file of a type you
-may not edit (an `.inc` fragment included into a `.c`). Treat an `n` row like this:
+The `ed` column says whether you can edit the row's file: `y` — it is in your tree, a
+`.c/.cc/.cpp/.cxx/.h/.hh/.hpp/.hxx` file, and not gitignored (when the debug info points at a
+`.y`/`.l` input, the row names the checked-in generated file that defines the function, such as
+`y.tab.c`); `n` — the hot function's code lives in a file you may not edit (`hotspots.json` gives
+the reason in `edit_note`): either a file the build generates that is not in your tree (an
+amalgamation: one generated `.c` concatenated from the project's sources), a generated file your
+tree's `.gitignore` marks as a build output, a generator input the debug info points at (a
+`.l`/`.y`/`.re` scanner or parser) with no editable generated file, a checked-in file of a type you
+may not edit (an `.inc` fragment included into a `.c`), or a protected file. Treat an `n` row like
+this:
 
-- the cost is real, so the row still ranks; but never edit the generated file — the next build
-  regenerates it and the fold silently disappears;
+- the cost is real, so the row still ranks; but never edit the generated file — the host rejects
+  an edit to a gitignored file, and the next build regenerates the others, so the fold silently
+  disappears;
 - find the function's real source in your tree (`grep -rn` for its name) and fold there if that
-  file is editable C/C++;
+  file is editable C/C++ (not gitignored);
 - if the code exists only in a file you may not edit (`.l`, `.y`, `.inc`), fold the C/C++
   functions it calls or that include it, or the data it is handed, instead; the row itself is then
   out of reach.

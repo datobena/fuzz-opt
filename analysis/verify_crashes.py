@@ -8,8 +8,10 @@ Two tiers, both via the canonical classifier in lib/crash_classify:
     timeouts, OOMs, and the empty-input boundary artifact. Fast, no docker.
 
   --reproduce  GOLD — additionally replay each candidate crash artifact on the
-    TARGET BINARY and confirm it actually crashes under the sanitizer, and that
-    the signature matches the manifest's expected crash_type. This rejects
+    TARGET BINARY and confirm it actually crashes under the sanitizer, and
+    whether it crashes at the PoC's location (poc/repro.log, else
+    poc/baseline_replay.log; lib/crash_location). Labels are reported, never
+    matched. This rejects
     fold-induced false-positive crashes and non-reproducible/flaky crashes
     (e.g. libavc's multithreaded decoder). Requires docker + built binaries +
     the crash artifacts present locally under
@@ -38,6 +40,18 @@ import config
 from lib.provenance import experiment_image
 import phase3_k8s as p3
 from lib import crash_classify as cc
+from lib.crash_location import MATCH, SHIFT_UNVERIFIED, match_location
+from lib.live_binary import source_line_map
+
+
+def _poc_reference(exp_dir: str, key: str) -> str:
+    """The target bug's reference report: ARVO's repro.log, else the PoC's
+    stored baseline replay (analysis/retriage_experiment.py writes it); ""."""
+    for name in ("repro.log", "baseline_replay.log"):
+        p = os.path.join(exp_dir, key, "poc", name)
+        if os.path.isfile(p):
+            return open(p, errors="replace").read()
+    return ""
 
 
 def _manifest(exp):
@@ -115,12 +129,12 @@ def main():
     a = ap.parse_args()
 
     manifest = _manifest(a.experiment)
-    sig = {e["project"]: e.get("crash_type", "") for e in manifest}
     ftgt = {e["project"]: e.get("fuzz_target", "") for e in manifest}
 
     cheap = collections.defaultdict(lambda: {"found": 0, "total": 0, "ttbs": []})
     gold = collections.defaultdict(lambda: {"matched": 0, "poc_crash": 0, "no_repro": 0,
-                                            "candidates": 0, "sigs": collections.Counter()})
+                                            "candidates": 0, "sigs": collections.Counter(),
+                                            "no_reference": 0, "shift_unverified": 0})
 
     for project, variant, name, cts, cutoff, exp_dir in _trial_records(a.experiment):
         k = (project, variant)
@@ -159,22 +173,29 @@ def main():
             if not art:
                 gold[k]["no_repro"] += 1
                 continue
-            # expected_signature=None -> returns (crashed_at_all, detected_signature);
-            # we bucket the match ourselves so non-repro vs wrong-signature are distinct.
+            # replay_crash -> (crashed_at_all, label, report); the location match
+            # is bucketed here so non-repro vs other-location are distinct.
             # The target's own prework image, NOT base-runner: every rebuilt
             # binary links libc++.so.1 dynamically and base-runner does not ship
             # it, so the binary fails to load (exit 127) and nothing is verified.
-            crashed, detected = cc.verify_crash_reproduces(
-                art, out_dir, ftgt.get(project, ""),
-                expected_signature=None, timeout=a.timeout,
+            crashed, detected, report = cc.replay_crash(
+                art, out_dir, ftgt.get(project, ""), timeout=a.timeout,
                 image=_target_image(project, os.path.join(exp_dir, key)))
             if not crashed:
                 gold[k]["no_repro"] += 1
                 continue
             gold[k]["poc_crash"] += 1
             gold[k]["sigs"][cc.normalize_signature(detected) or "?"] += 1
-            if cc.normalize_signature(detected) == cc.normalize_signature(sig.get(project, "")):
-                gold[k]["matched"] += 1
+            ref = _poc_reference(exp_dir, key)
+            if not ref:
+                gold[k]["no_reference"] += 1
+            else:
+                result = match_location(report, ref,
+                                        a_lines=source_line_map(out_dir, ftgt.get(project)))
+                if result == MATCH:
+                    gold[k]["matched"] += 1
+                elif result == SHIFT_UNVERIFIED:
+                    gold[k]["shift_unverified"] += 1
 
     print(f"\n=== {a.experiment}: canonical bug-find counts (cheap) ===")
     for project in sorted({p for p, _ in cheap}):
@@ -191,11 +212,16 @@ def main():
                 # "found a bug" = a real crash that reproduces, ANY signature.
                 # matched (the specific manifest CVE) is informational only.
                 line += (f"   | POC-CRASH {g['poc_crash']}/{g['candidates']}"
-                         f", non-repro {g['no_repro']}  bugs:[{sigs}]"
-                         f"  (of which manifest-CVE sig: {g['matched']})")
+                         f", non-repro {g['no_repro']}  labels:[{sigs}]"
+                         f"  (of which at the PoC's location: {g['matched']}"
+                         + (f", {g['no_reference']} with no PoC reference"
+                            if g["no_reference"] else "")
+                         + (f", {g['shift_unverified']} fold shift unverified"
+                            if g["shift_unverified"] else "") + ")")
             print(line)
     if a.reproduce:
-        print("\n  target signatures:", {e['project']: e.get('crash_type') for e in manifest})
+        print("\n  manifest labels (reporting only):",
+              {e['project']: e.get('crash_type') for e in manifest})
     print()
 
 

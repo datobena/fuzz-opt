@@ -12,10 +12,12 @@ and only some are the bug under study. Two ways to get this wrong:
   * taking the earliest corrupts TTB, because the first crash is usually a
     shallower, unrelated bug
 
-So each artifact is replayed and matched against the manifest's crash_type. This
-is the same gold-standard check crash_classify.verify_crash_reproduces performs,
-reusing prework.verify.classify_run so the four-state discipline is identical:
-an artifact that fails to EXECUTE is an error, never "not the target bug".
+So each artifact is replayed and matched against the target bug's REFERENCE
+report (ARVO's repro.log, or the PoC replayed on the baseline build) by crash
+location (lib/crash_location), reusing prework.verify.classify_run so the
+four-state discipline is identical: an artifact that fails to EXECUTE is an
+error, never "not the target bug". The manifest's crash_type label is never
+compared: the harness and optimizer folds both change the label of one bug.
 """
 from __future__ import annotations
 
@@ -30,8 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib.afl import collect_crashes
-from lib.crash_classify import (replay_sanitizer_env, sanitizer_identity,
-                                ubsan_signature_matches)
+from lib.crash_classify import replay_sanitizer_env, sanitizer_identity
 from prework.verify import classify_run
 
 logger = logging.getLogger(__name__)
@@ -46,24 +47,37 @@ class _Ctx:
     image: str
     out_dir: str
     fuzz_target: str
-    expected_signature: str
+    expected_signature: str   # the manifest label: recorded, never compared
     timeout: int = 120
-    # ARVO's own reproducer output for this target's PoC (its repro.log). When
-    # present it OUTRANKS expected_signature, because the sanitizer label is a
-    # property of the harness, not of the bug: the same invalid read lands in a
-    # heap redzone under libFuzzer ("heap-buffer-overflow") and in the
-    # shared-memory redzone under AFL++ persistent mode ("use-after-poison").
-    # prework.verify.matches_reference documents this on yara and c-blosc2 with
-    # frame-for-frame identical stacks. Matching the manifest label instead
-    # scores every AFL replay wrong_crash -- including the verified PoC itself.
-    reference: str = ""
+    # The target bug's own report(s): ARVO's repro.log for this PoC, or the PoC
+    # replayed on the baseline build (several PoCs: a list, any matches). The
+    # target bug is the one at THIS location. The sanitizer label is a property
+    # of the harness and of the memory layout, not of the bug: the same invalid
+    # read lands in a heap redzone under libFuzzer ("heap-buffer-overflow") and
+    # in the shared-memory redzone under AFL++ persistent mode
+    # ("use-after-poison") -- prework.verify.matches_reference documents this
+    # on yara and c-blosc2 -- and a fold that moves a buffer to the stack or
+    # into a pool relabels it again.
+    reference: str | list[str] = ""
+    # lib/crash_location.LineMap of out_dir's build (lib/live_binary
+    # .source_line_map): its lines -> pristine lines, for the fold shift.
+    line_map: object = None
 
 
 def _replay(ctx: _Ctx, path: Path) -> tuple[str, str]:
-    """Replay one artifact. Returns (verdict, detected_signature).
+    """Replay one artifact. Returns (verdict, detected_signature)."""
+    run = replay_report(ctx, path)
+    if run is None:
+        return "did_not_run", ""
+    return _verdict(run[1], run[0], ctx)
+
+
+def replay_report(ctx: _Ctx, path: Path) -> tuple[int, str] | None:
+    """Replay one input on ctx's binary: (returncode, output), None on failure.
 
     Runs in the prework image rather than base-runner: the target links the
-    pinned LLVM's shared libc++, which base-runner does not carry.
+    pinned LLVM's shared libc++, which base-runner does not carry. Also how a
+    reference is made from the PoC on the baseline build (retriage_experiment).
     """
     # AFL names every artifact `id:000000,sig:06,src:...` -- and `docker -v`
     # parses host:container:mode on colons, so mounting the artifact by its own
@@ -77,11 +91,12 @@ def _replay(ctx: _Ctx, path: Path) -> tuple[str, str]:
             shutil.copyfile(path, staged)
         except OSError as e:
             logger.warning("triage: cannot stage %s: %s", path.name, e)
-            return "did_not_run", ""
-        # UBSAN_OPTIONS: FuzzBench's replay set plus symbolize=1 (see
-        # crash_classify.replay_sanitizer_env). Without it a FuzzBench bug
-        # build's UBSan abort still fires, but this keeps the report identical
-        # to what afl-fuzz saw. ASAN_OPTIONS is unchanged.
+            return None
+        # UBSAN_OPTIONS: FuzzBench's replay set plus symbolize=1 and inline
+        # frames (see crash_classify.replay_sanitizer_env). Without it a
+        # FuzzBench bug build's UBSan abort still fires, but this keeps the
+        # report identical to what afl-fuzz saw. ASAN_OPTIONS: detect_leaks=0
+        # plus the full malloc unwind.
         env = replay_sanitizer_env("detect_leaks=0")
         cmd = [
             "docker", "run", "--rm", "--privileged",
@@ -89,7 +104,7 @@ def _replay(ctx: _Ctx, path: Path) -> tuple[str, str]:
             "-v", f"{Path(ctx.out_dir).absolute()}:/out:ro",
             "-v", f"{staged}:/testcase:ro",
             "--entrypoint", "/bin/bash", ctx.image, "-lc",
-            f"export ASAN_OPTIONS=detect_leaks=0; /out/{ctx.fuzz_target} /testcase",
+            f"export ASAN_OPTIONS={env['ASAN_OPTIONS']}; /out/{ctx.fuzz_target} /testcase",
         ]
         try:
             r = subprocess.run(
@@ -97,41 +112,50 @@ def _replay(ctx: _Ctx, path: Path) -> tuple[str, str]:
                 timeout=ctx.timeout,
             )
         except subprocess.TimeoutExpired:
-            return "did_not_run", ""
-    blob = (r.stdout or "") + (r.stderr or "")
-    return _verdict(blob, r.returncode, ctx)
+            return None
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
 def _verdict(blob: str, returncode: int, ctx: _Ctx) -> tuple[str, str]:
     """(verdict, detected_signature) for one replay's output.
 
-    A UBSan-only finding prints "SUMMARY: UndefinedBehaviorSanitizer:
-    undefined-behavior" -- the same label for all 16 checks -- and no stack, so
-    classify_run's label/stack comparison cannot identify it. Its identity is
-    the check plus file:line (crash_classify.ubsan_identity), matched against
-    expected_signature by ubsan_signature_matches. There is no ARVO reference
-    stack for a UBSan finding, so a reference never turns one into poc_crash.
+    The verdict is classify_run's location match against ctx.reference. The
+    detected signature is the label, for the record: the SUMMARY class, or for
+    a UBSan finding (whose SUMMARY says "undefined-behavior" for all 16 checks)
+    "ubsan:<check>:<file>:<line>" (crash_classify.ubsan_identity). A UBSan
+    finding is located by that file:line, so a reference (e.g. bloaty's null
+    access, an ASan SEGV at debug_info.h:360 on an old build) can match it.
     """
+    verdict = classify_run(blob, returncode, ctx.expected_signature,
+                           reference=ctx.reference or None, line_map=ctx.line_map)
     ident = sanitizer_identity(blob)
     if ident and ident.get("sanitizer") == "UndefinedBehaviorSanitizer":
-        hit = (not ctx.reference) and ubsan_signature_matches(ident, ctx.expected_signature)
-        return ("poc_crash" if hit else "other_crash"), ident["signature"]
-    verdict = classify_run(blob, returncode, ctx.expected_signature,
-                           reference=ctx.reference or None)
+        return verdict, ident["signature"]
     m = _SUMMARY_RE.search(blob)
     return verdict, (m.group(1).strip() if m else "")
 
 
 def triage_trial(
     crashes_dir: str | Path, *, image: str, out_dir: str, fuzz_target: str,
-    expected_signature: str, timeout: int = 120, reference: str = "",
+    expected_signature: str = "", timeout: int = 120,
+    reference: str | list[str] = "", line_map="auto",
 ) -> list[dict]:
     """Replay every crash artifact and classify it. Earliest first.
 
-    Pass ``reference`` (the PoC's repro.log) whenever it exists: identity then
-    comes from the crash LOCATION rather than the sanitizer label. See _Ctx.
+    ``reference`` is required: the PoC's repro.log, or the PoC replayed on the
+    baseline build (a list for several PoCs). The target bug is identified by
+    its crash LOCATION; a sanitizer label cannot identify it. See _Ctx.
     """
-    ctx = _Ctx(image, out_dir, fuzz_target, expected_signature, timeout, reference)
+    refs = [reference] if isinstance(reference, str) else list(reference or [])
+    if not any(refs):
+        raise ValueError(
+            "triage_trial needs the target bug's reference report (the PoC's "
+            "repro.log, or the PoC replayed on the baseline build); the "
+            f"sanitizer label {expected_signature!r} cannot identify the bug")
+    if line_map == "auto":
+        from lib.live_binary import source_line_map  # noqa: PLC0415
+        line_map = source_line_map(out_dir, fuzz_target)
+    ctx = _Ctx(image, out_dir, fuzz_target, expected_signature, timeout, reference, line_map)
     crashes_dir = Path(crashes_dir)
 
     # collect_crashes also reads the crashes.<timestamp> archives AFL creates on
@@ -184,5 +208,8 @@ def summarize_triage(triaged: list[dict]) -> dict:
         "total": len(triaged),
         "poc_crash": sum(1 for t in triaged if t.get("verdict") == "poc_crash"),
         "other_crash": sum(1 for t in triaged if t.get("verdict") == "other_crash"),
+        # a fold-helper crash whose call site could not be placed against the
+        # pristine sources: neither a find nor a miss
+        "shift_unverified": sum(1 for t in triaged if t.get("verdict") == "shift_unverified"),
         "errors": sum(1 for t in triaged if t.get("verdict") == "did_not_run"),
     }

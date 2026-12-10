@@ -15,19 +15,21 @@ docs/superpowers/specs / the approved plan for the full rationale.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import config
 import phase2_setup
@@ -39,7 +41,7 @@ from lib import afl
 from lib import afl_launch
 from lib import target_kind
 from lib import corpus as corpus_util
-from lib import tracked_git
+from lib import tracked_git, recorded_tree
 from lib import cpu_ledger, crash_classify, docker_util
 from lib import afl_replay
 from lib.live_binary import live_binary as _live_binary
@@ -1267,6 +1269,10 @@ class RoundContext:
     # The current round's round_sanitizer_record, written into every
     # round_provenance.json it produces.
     round_sanitizer: dict = field(default_factory=lambda: round_sanitizer_record({}))
+    # The experiment's never-edited copy of source_tree. Every host build of a
+    # candidate compiles it plus the candidate's recorded cumulative diff, and
+    # cumulative.diff is recorded against it. "" -> the round's own baseline.
+    pristine_tree: str = ""
 
 
 @dataclass
@@ -1338,11 +1344,34 @@ def _git_init_baseline(tree):
                    cwd=str(tree), capture_output=True, env=env)
 
 
-def _write_cumulative_diff(tree, out_path):
-    r = subprocess.run(tracked_git.git_cmd(tree) + ["diff", "iter_00", "HEAD"],
-                       cwd=str(tree), capture_output=True, text=True)
-    with open(out_path, "w") as f:
-        f.write(r.stdout or "")
+def _write_cumulative_diff(ctx: "RoundContext", diff_dir: str) -> None:
+    """cumulative.diff of a KEPT round: exactly the diff its binary was built from.
+
+    phase2 recorded it (candidate_cumulative.diff: a byte comparison of every file
+    against the experiment's pristine tree, never `git diff`, which skips
+    gitignored files) right before the authoritative build, and that build
+    compiled pristine + this diff. Re-derived from the accepted tree as a check;
+    a mismatch means the tree moved after the build and is logged loudly, while
+    the file still records what the kept binary was built from.
+    """
+    out_path = os.path.join(diff_dir, "cumulative.diff")
+    built = os.path.join(diff_dir, phase2_setup.CANDIDATE_CUMULATIVE_DIFF)
+    now = None
+    if ctx.pristine_tree:
+        try:
+            now = recorded_tree.tree_diff(ctx.pristine_tree, ctx.source_tree)
+        except recorded_tree.RecordedTreeError as e:
+            logger.error("cumulative diff of %s cannot be re-derived: %s", ctx.source_tree, e)
+    if os.path.isfile(built):
+        data = Path(built).read_bytes()
+        if now is not None and now.encode("utf-8", "surrogateescape") != data:
+            logger.error("the kept tree %s no longer matches the diff its binary was "
+                         "built from (%s); recording the built diff", ctx.source_tree, built)
+        Path(out_path).write_bytes(data)
+    elif now is not None:
+        phase2_setup._write_diff(out_path, now)
+    else:
+        logger.error("no recorded cumulative diff for %s; cumulative.diff not written", diff_dir)
 
 
 def _reassert_edit_mtimes(source_tree) -> None:
@@ -1413,6 +1442,10 @@ def _carry_forward_agent_memory(online_dir: str, iter_n: int) -> bool:
     trial independence is unchanged. It is the carry-forward the cumulative source
     tree already provides, extended to the agent's notes. Carried after a rejected
     round too: "I tried X and it regressed" is the most useful note there is.
+
+    The round notes file the prompt tells the agent to keep
+    (sandbox.launch.ROUND_NOTES_PATH) lives in that memory directory, so this is
+    also what carries it. Only files the agent wrote are copied; nothing is added.
     """
     cur = Path(online_dir) / f"iter_{iter_n:02d}" / "sandbox" / "transcripts"
     for prev_n in range(iter_n - 1, -1, -1):
@@ -1439,6 +1472,62 @@ def _carry_forward_agent_memory(online_dir: str, iter_n: int) -> bool:
                         prev_n, iter_n)
         return carried
     return False
+
+
+def _round_notes_file(online_dir: str, iter_n: int) -> Path:
+    """Host path of this round's sandbox.launch.ROUND_NOTES_PATH: the round's
+    <iter>/sandbox/transcripts dir is what the session mounts at
+    TRANSCRIPTS_MOUNT (sandbox/session.py: out_dir is <iter>/validation_out)."""
+    from sandbox import launch
+    rel = PurePosixPath(launch.ROUND_NOTES_PATH).relative_to(launch.TRANSCRIPTS_MOUNT)
+    return (Path(online_dir) / f"iter_{iter_n:02d}" / "sandbox" / "transcripts"
+            / rel)
+
+
+def _round_notes_digest(path: Path) -> tuple[int, str] | None:
+    """(bytes, sha256) of the round notes file, or None when it is absent,
+    unreadable or not a regular file. The agent controls this path: a symlink
+    is not followed and a FIFO or device is never read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        h, n = hashlib.sha256(), 0
+        while chunk := os.read(fd, 1 << 20):
+            h.update(chunk)
+            n += len(chunk)
+        return n, h.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _check_round_notes(iter_n: int, path: Path,
+                       carried_in: tuple[int, str] | None) -> dict:
+    """Record only: did this round's agent keep its round notes?
+
+    Compared with ``carried_in``, the file's digest after the carry and before
+    the round's first session. ``updated`` is False for a file still
+    byte-identical to what was carried in, and for no file. One INFO line, or a
+    WARNING when not updated. The result goes into round_provenance.json only:
+    it never rejects, retries or changes the round, and the agent never sees it.
+    """
+    after = _round_notes_digest(path)
+    rec = {"present": after is not None,
+           "updated": after is not None and after != carried_in,
+           "bytes": after[0] if after is not None else 0}
+    if rec["updated"]:
+        logger.info("online round %d: round notes updated (%d bytes)",
+                    iter_n, rec["bytes"])
+    else:
+        logger.warning("online round %d: round notes NOT updated this round "
+                       "(present=%s, %d bytes); recorded only", iter_n,
+                       rec["present"], rec["bytes"])
+    return rec
 
 
 def _gate_crash_check(ctx: RoundContext, iter_n: int, round_corpus: dict,
@@ -1591,6 +1680,10 @@ def _round_produced_evidence(diff_dir: str, build_ok: bool) -> bool:
 # Outcome of a round whose harness prebuild (corpus freeze, baseline profile,
 # hotspot table, target-source sample floor) failed. No agent runs for it.
 PREBUILD_FAILED_OUTCOME = "prebuild-failed"
+# Outcome of a round whose last candidate turned AddressSanitizer off: the host
+# refused to build it (lib/asan_policy), so it was never gated. A rule break, like
+# rejected-source-scope, not evidence about the target.
+ASAN_DISABLED_OUTCOME = "rejected-asan-disabled"
 AGENT_NOT_REMOVED_OUTCOME = "agent-not-removed"
 AGENT_NOT_REMOVED_WAIT_OUTCOME = "agent-not-removed-wait"
 
@@ -1995,6 +2088,12 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
     # Nothing skips a function now: the agent sees the current profile and may
     # retry anything, including folds it previously reverted. ledger.json is still
     # written as a record (see _record_ledger) but no longer feeds the prompt.
+    # What carries between rounds instead is the agent's OWN round notes (the
+    # prompt names the file, sandbox.launch.ROUND_NOTES_PATH, only under the
+    # per-trial loop with the find-and-remove-docs skill -- see
+    # phase2_setup.round_notes_enabled; carried by _carry_forward_agent_memory
+    # below). The host adds nothing of its own to them (no gate results); it
+    # only records whether the round updated them (_check_round_notes).
 
     last_build: dict = {}
 
@@ -2033,12 +2132,25 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
     # of re-deriving them on a fresh container every time. See
     # _carry_forward_agent_memory.
     carried_memory = _carry_forward_agent_memory(ctx.online_dir, iter_n)
+    # Only the per-trial loop has a next round of the same trial; the legacy
+    # shared-optimizer loop (ctx.trial None) does not keep round notes.
+    per_trial_online = ctx.trial is not None
+    notes_file = notes_carried_in = None
+    notes_on = phase2_setup.round_notes_enabled(per_trial_online)
+    if notes_on:
+        notes_file = _round_notes_file(ctx.online_dir, iter_n)
+        notes_carried_in = _round_notes_digest(notes_file)
 
     try:
         build_ok = phase2_setup.optimize_and_build(
             ctx.source_tree, ctx.fuzz_target, diff_dir, project=ctx.project,
             build_fn=build_fn, codex_extra_env=env, use_wrapper_validation=True,
-            extra_prompt_directives=None, deadline=ctx.deadline)
+            extra_prompt_directives=None, deadline=ctx.deadline,
+            pristine_dir=ctx.pristine_tree or None,
+            per_trial_online=per_trial_online,
+            # Only with round notes on: names the notes section the agent
+            # heads, so every session of this round writes to the same one.
+            round_n=iter_n if notes_on else None)
     except phase2_setup.MutationAugmentationError as exc:
         logger.warning("online iter %d: mutation augmentation failed: %s", iter_n, exc)
         ctx.previous_best_bin = apply_round_outcome(
@@ -2069,6 +2181,9 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
             carried_memory=carried_memory, stage=getattr(exc, "stage", ""))
     # The prebuild got this round to an agent: any prebuild-failure streak ends.
     ctx.prebuild_fail_stage, ctx.prebuild_fail_streak = "", 0
+    # Every agent session of the round has ended (optimize_and_build returned).
+    round_notes = (_check_round_notes(iter_n, notes_file, notes_carried_in)
+                   if notes_file is not None else None)
 
     # refresh the parsed profile (used to record attempt ranks + next round's re-open)
     ctx.last_profile = _parse_profile_ranks(os.path.join(diff_dir, "profiles", "profile_once"))
@@ -2090,6 +2205,14 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
                 'report': scope_report} if active_scope_failure else None)
     if opt_rej:
         optimization_ready = False
+    # The round's last authoritative build was refused, never built or gated: the
+    # candidate turns AddressSanitizer off (phase2_setup.ASAN_REFUSAL_REPORT).
+    asan_report = os.path.join(diff_dir, phase2_setup.ASAN_REFUSAL_REPORT)
+    if (not build_ok and not opt_rej
+            and phase2_setup.source_scope.active_rejection(asan_report)):
+        opt_rej = {'stage': 'asan_disabled',
+                   'reason': 'host refused to build a candidate that turns '
+                             'AddressSanitizer off', 'report': asan_report}
     replay = None
     if optimization_ready:
         with cpu_ledger.timed("bug_survival_check", cores=1):
@@ -2138,6 +2261,8 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
         outcome = "kept"
     elif opt_rej and opt_rej.get("stage") == "source_scope":
         outcome = "rejected-source-scope"
+    elif opt_rej and opt_rej.get("stage") == "asan_disabled":
+        outcome = ASAN_DISABLED_OUTCOME
     elif opt_rej and opt_rej.get("stage") == "optimized_poc_verify":
         outcome = "rejected-removed-bug"
     elif opt_rej and opt_rej.get("stage") == "new_crashes":
@@ -2172,7 +2297,7 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
     if not ctx.poc_path:
         bug_survived = "no-poc"
     elif not optimization_ready and outcome in (
-            "build-failed", "no-fold", "agent-failed"):
+            "build-failed", "no-fold", "agent-failed", ASAN_DISABLED_OUTCOME):
         bug_survived = "unchecked"
     else:
         bug_survived = "yes" if opt_crashes else "NO"
@@ -2197,6 +2322,9 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
         },
         "optimizer": phase2_setup.optimizer_provenance(),
         "agent_memory_carried": carried_memory,
+        # Whether the agent kept its round notes this round (_check_round_notes);
+        # None when the round keeps none (phase2_setup.round_notes_enabled).
+        "round_notes": round_notes,
         # Round corpus (crash filter + sizing) and the gate's crash check.
         "corpus": round_corpus,
         "crash_check": crash_check,
@@ -2233,7 +2361,7 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
         prev_tag=ctx.prev_tag)
     if optimization_ready:
         ctx.prev_tag = f"iter_{iter_n:02d}"
-        _write_cumulative_diff(ctx.source_tree, os.path.join(diff_dir, "cumulative.diff"))
+        _write_cumulative_diff(ctx, diff_dir)
         return (True, opt_bin_dir, True)
     # Did this round tell us something about the TARGET, or only about the
     # plumbing? A gate rejection and a genuine "the agent found nothing worth
@@ -2245,7 +2373,7 @@ def run_round(ctx: RoundContext, state: OnlineState, iter_n: int):
     # _round_produced_evidence reads the agent report the round just saved, so
     # the distinction is drawn from what actually happened rather than from a
     # boolean that conflates the two.
-    return (False, None, False if outcome == 'rejected-source-scope'
+    return (False, None, False if outcome in ('rejected-source-scope', ASAN_DISABLED_OUTCOME)
             else _round_produced_evidence(diff_dir, build_ok))
 
 
@@ -3360,7 +3488,10 @@ def run_online(entry: dict, experiment_id: str, duration: int | None = None) -> 
                 ledger_path=os.path.join(tdir, "ledger.json"),
                 swap_timeline_path=os.path.join(tdir, "swap_timeline.json"),
                 profile_cpu=t_cpu, rebuild_fn=t_rebuild, wrapper_env_fn=t_wrapper,
-                trial=t)
+                trial=t,
+                # The same project dir in the experiment's extracted tree, which
+                # no optimizer edits (each edits its own copy, t_src).
+                pristine_tree=str(Path(source_root) / Path(t_src).relative_to(t_src_root)))
             tctx.online_trials = [t]
             contexts.append(tctx)
         logger.info("per-trial optimizers: %d contexts, profile cores %s",
@@ -3372,6 +3503,14 @@ def run_online(entry: dict, experiment_id: str, duration: int | None = None) -> 
         iter0_bin = os.path.join(online_dir, "iter_00", "bin")
         os.makedirs(iter0_bin, exist_ok=True)
         shutil.copytree(baseline_bin_dir, iter0_bin, dirs_exist_ok=True)
+        # This mode edits the extracted tree itself, so the pristine tree every
+        # build starts from (and cumulative.diff is recorded against) is a copy
+        # taken now, before any round, timestamps kept.
+        legacy_pristine = os.path.join(online_dir, "pristine_source",
+                                       Path(project_src_dir).name)
+        if os.path.isdir(legacy_pristine):
+            shutil.rmtree(legacy_pristine, ignore_errors=True)
+        shutil.copytree(project_src_dir, legacy_pristine, symlinks=True)
         _git_init_baseline(project_src_dir)
         _commit_and_tag(project_src_dir, "iter_00")
         _cache = (_seed(_ccache_template, _trial_dir(online_dir))
@@ -3386,7 +3525,8 @@ def run_online(entry: dict, experiment_id: str, duration: int | None = None) -> 
             prev_tag="iter_00", optimized_bin_dir=optimized_bin_dir,
             ledger_path=os.path.join(online_dir, "ledger.json"),
             swap_timeline_path=os.path.join(online_dir, "swap_timeline.json"),
-            profile_cpu=profile_cpu, rebuild_fn=rebuild_fn, wrapper_env_fn=wrapper_env_fn)
+            profile_cpu=profile_cpu, rebuild_fn=rebuild_fn, wrapper_env_fn=wrapper_env_fn,
+            pristine_tree=legacy_pristine)
         ctx.online_trials = online_trials
         contexts = [ctx]
 

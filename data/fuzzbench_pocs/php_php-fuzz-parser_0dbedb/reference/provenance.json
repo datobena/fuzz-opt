@@ -1,0 +1,16 @@
+{
+  "poc_gh9138_segv.php": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-php-src/php-src-fuzzbench-900013/baseline/bin",
+    "image": "fb-aflpp/php_php-fuzz-parser_0dbedb",
+    "recorded": "2026-12-09T22:35:28",
+    "label": "ubsan:null",
+    "location": "zend_ast_evaluate_ex@zend_ast.c<-zend_ast_evaluate@zend_ast.c<-zval_update_constant_ex@zend_execute_API.c"
+  },
+  "poc_gh9136_assert.php": {
+    "bin_dir": "/data/fuzz-opt/results/online-24h-r2-php-src/php-src-fuzzbench-900013/baseline/bin",
+    "image": "fb-aflpp/php_php-fuzz-parser_0dbedb",
+    "recorded": "2026-12-09T22:35:28",
+    "label": "assert",
+    "location": "zend_compile_const_expr_magic_const@zend_compile.c"
+  }
+}

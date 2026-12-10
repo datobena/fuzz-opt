@@ -112,9 +112,81 @@ try.
 - **Replacing an algorithm or data structure.** Every reader that decides must get the same values,
   including the same choice between equal items. Do not make large inputs slow enough to time out,
   or make memory use unbounded. Either keep the original method above a size limit, or state the
-  bound on input size that makes the new method safe.
+  bound on input size that makes the new method safe and the worst case at it. Our campaigns run
+  AFL++ with no `-G`, so the engine cap is 1 MB (`MAX_FILE`) and the timeout is 1 s (`-t 1000`): at
+  1 MB a linear scan is about 10^6 short steps, about a millisecond; a quadratic one times out.
+  - *Tie-break trap:* Dijkstra and A\* both return a shortest path, but not always the same one when
+    two are equally short. If a later branch reads the path and not just its length, the swap is NOT
+    ALLOWED unless it picks the same path.
+  - *Order:* if a decision reads iteration order, keep it. Never let it depend on pointer values
+    (ASLR is on), time, or a random hash seed.
 - **Replacing a result with a fixed value.** Every reader of that result must be one that throws it
-  away.
+  away. This covers time, clocks, random numbers, random keys, and `getpid` under a fork server.
+  A timestamp that is only printed qualifies. A frozen value that reaches a condition, a check, a
+  timeout, or cleanup is NOT ALLOWED, even though the original value was random. Never stub a lock,
+  clock, random source, or system call just because it is hot; each one gets the full check.
+- **Changing how memory is allocated.** Allocations may move, merge or be recycled. Any allocation
+  you still make goes through the allocator the site already calls; where that allocator counts,
+  limits or injects failures, change none of its allocations (it decides on the count). C++
+  `new`/`delete` sites, if you pool them at all, call `operator new`/`operator delete` through the
+  pool, not `malloc`/`free`. ASan must still report every overflow, use-after-free, double free and
+  bad free the original reports, and a read of never-written bytes must see what it saw: ASan's
+  `malloc` sets the first min(n, 4096) bytes to `0xbe` (`calloc` to 0). A lost report is a hidden
+  crash (Bugs rule): NOT ALLOWED. In storage you lay out yourself (an inline buffer, merged
+  allocations), start each `n`-byte object on a 16-byte boundary, as `malloc` does, with at least
+  max(32, n + 16) poisoned bytes before and after it; ASan's own gap reaches up to that (24 B after
+  40 B, 120 B after 200 B). Say how ASan still reports it in `removed code`.
+  - *Inline buffer instead of an exact-size heap block* (shape c). Take the inline path only when
+    the buffer holds that head and tail around `n`; poison both and fill with `0xbe`. `buf` must not
+    escape: nothing frees, reallocs or keeps it past the call (otherwise a heap use-after-free
+    becomes a stack-use-after-return or a bad free). The spill `malloc` must still be able to fail
+    where the original's could.
+  - *Merged allocations* (shape d): one fixed layout with one lifetime, not an arena. Merge only
+    pieces the original frees together and that nothing frees or reallocs separately; otherwise a
+    piece the original freed early stays valid. Give every piece the head, tail (the last piece's
+    included) and fill above. Any other merge is NOT ALLOWED.
+  - *Arenas*, meaning many objects handed out over time from one block (recycled, or freed with an
+    owner), are NOT ALLOWED: they can hide overflows into neighbouring objects, hide leaks from
+    LeakSanitizer, and change overflow and double-free labels.
+  - *Pools* (class 6) are a suggestion, not a requirement: decide whether pooling removes
+    discovery-orthogonal work for this target. ASan's `malloc`/`free` pair costs about 260-285 ns,
+    much of it report stacks and general allocator work that decide nothing; a minimal pool costs
+    about 35 ns but drops checks, and `scripts/pool_sketch.h`, which keeps them, about 90-110 ns.
+    Reuse starts only after about 66 MB of pooled releases in one process, and each timing-gate pass
+    starts a fresh fork server, so the gate sees the full gain only when one pass releases far more
+    than that; a cold pool still measured about 15% cheaper (232 vs 275 ns). Don't bother when the
+    sites you would redirect hold under about 5% of the allocator column; n is under 16 (the queued
+    chunks take about 140 MB at n = 40, 400 MB at n = 8 and 3 GB at n = 1, in a 4 GB container, and
+    an OOM is a crash); the type is freed at many or untraceable sites; its size varies; more than
+    one thread allocates it; or the target's children restart every 1,000-3,000 execs.
+    The only allowed shape is the sketch's: real `malloc(n)` chunks of one fixed size per pool,
+    queued on release under ONE released-bytes counter shared by every pool, and handed out again
+    only after 66 MB of requested bytes were released after them; never flushed per input or when
+    idle. A hand-out unpoisons exactly `n` bytes and sets the first min(n, 4096) to `0xbe` (0 at
+    calloc sites). Double, interior, foreign, global and stack releases reach ASan or the real
+    `free()`, never `abort()`. A queued chunk that a plain `free()` released behind the pool's back
+    is reported or dropped only when the pool reaches that entry, 66 MB or more later and on another
+    input (so the report will not reproduce), or never; this does not replace routing every free.
+    Pool only sites that always request exactly `n` bytes; `fold_realloc` sends any other size,
+    unchanged, to `malloc`. The sketch's ASan-only `#if` (the ownership test; without ASan the pool
+    is a pass-through) changes no decision, so it is not a fuzzing-mode switch. Route every malloc,
+    free and realloc of the type through `fold_alloc`, `fold_free` and `fold_realloc`; list them and
+    every `malloc_usable_size` site in `readers` (one you cannot trace makes it NOT ALLOWED). One
+    thread or a lock; no address-taken local in the pool's functions.
+    Before timing, run `scripts/pool_selftest.sh <file> <n>` for each pooled size. It copies the
+    block between `FOLD_POOL_BEGIN` and `FOLD_POOL_END` out of the source tree, builds it alone
+    under ASan as C or C++, and runs 20 cases: 14 planted bugs and 6 behaviour checks (about
+    10-30 s). Any FAIL is NOT ALLOWED. A SKIP means a check could not run there (LeakSanitizer or
+    objdump missing): it went untested, which is neither a pass nor a failure. A use of a queued
+    chunk reports `use-after-poison`: allowed, crashes are re-checked on the original.
+
+  Use `ASAN_POISON_MEMORY_REGION` / `ASAN_UNPOISON_MEMORY_REGION` (`<sanitizer/asan_interface.h>`).
+  Both compile to nothing without ASan and change no decision, so they are not a fuzzing-mode
+  switch. A hit on poisoned bytes reports `use-after-poison`, still a crash at the same access.
+  Unpoison only bytes of your own inline, pooled or merged storage that the original handed out as
+  valid, or that you poisoned yourself and are releasing (gcc builds keep stack poison after
+  return); never memory ASan itself poisoned or that you passed to `free()`. Never turn ASan off
+  (see "Never").
 - **Changing anything used in more than one place** — a shared default, a common helper, a global.
   List every user and run the check for each one.
 
@@ -126,9 +198,24 @@ try.
 - Never make behavior depend on a fuzzing-mode switch: `FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`,
   `FUZZING_BUILD_MODE`, `LIB_FUZZING_ENGINE`, or any flag or macro that exists only in the fuzz
   build. Make a change for all builds, or not at all. A fuzz-only switch lets the fuzzer skip the
-  very code it should test, and the timing gate will not notice.
-- Never replace or wrap the allocator to avoid sanitizer checks. Every real allocation the target
-  still makes must keep its sanitizer checks.
+  very code it should test, and the timing gate will not notice. A real case: an agent set a
+  library's own skip-this-pass flag under `#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`. It ran
+  1.3× faster only because the fuzzer stopped running that pass, so no bug in it could be found any
+  more. On the same target, caching a table that was rebuilt identically on every input was
+  allowed (reuse rule): 1.1× faster, with every pass still running.
+- Never replace or wrap `malloc`, `free`, `new`, `delete`, or a project-wide allocation hook, and
+  never move an allocation out of ASan's sight to skip its checks. Every allocation still made
+  through the allocator keeps ASan's checks. The memory rule's chunk pool is the one exception: it
+  recycles real ASan chunks and keeps every check.
+- Never turn AddressSanitizer off for any function, including your own `fold_*` helpers: no
+  `no_sanitize("address")` (or `"kernel-address"`, `"all"`), `no_sanitize_address`,
+  `no_address_safety_analysis` or `disable_sanitizer_instrumentation`, in any attribute spelling,
+  `#pragma clang attribute`, or macro that expands to one. The build refuses it.
+  `no_sanitize("coverage")` on inserted functions (below) stays as it is.
+- Never unpoison memory ASan itself poisoned: `ASAN_UNPOISON_MEMORY_REGION` is a second way to turn
+  ASan off. Unpoison only bytes of your own inline, pooled or merged storage that the original
+  handed out as valid, or that you poisoned yourself (memory rule); never memory you passed to
+  `free()`.
 
 ### The change record (required)
 
@@ -136,9 +223,15 @@ Write this record for every change you try, kept or not, before you time it:
 
 ```
 change:        <file:function — one line on what you changed>
+trigger:       <the hotspots.txt row(s) and dominant column, or the shape or class that led here>
+pattern:       <the rewrite: reset only used entries, inline buffer + spill, parse once, …>
+expected:      <expected cut in replay time, and why: paid on every execution? share of caused%?>
 produces:      <the items from step 1>
 readers:       <each reader: file:line — decides | thrown away — why>
 removed code:  <can it crash on some input? no, because … | yes, so it still runs>
+               <a pool: shape, n, delay, fill, bad-release path, self-test result>
+fuzz target:   <if you remove or freeze work: why it is not the primitive the harness fuzzes
+                (Scope rule 2); else n/a>
 reuse key:     <if any: the key, and why it covers everything the result depends on>
 other users:   <if shared code: how many, all listed and checked>
 unsure about:  <nothing | what>
@@ -310,7 +403,9 @@ refreshes a profile:
 Defaults:
 
 - mode: the change check applies in every mode. `FUZZ_SOURCE_FOLDS_MODE=aggressive` (or a caller
-  asking for aggressive mode) means: take on larger and harder changes. It never relaxes the check.
+  asking for aggressive mode) means: take on larger and harder changes, such as subsystem rewrites,
+  changes across several files, and the candidate with the bigger expected win. It never relaxes
+  the check.
 - replay repeats: `3`
 - stop rule: ranked hotspot list exhausted, or the safety cap (max cycles / wall-clock) is hit
 
@@ -340,11 +435,148 @@ skill directory):
     a speedup as weaker evidence and demand a wider margin. `--min-partial-units` (default `0`) sets
     the floor below which a truncated run is too startup-dominated to trust.
 - `scripts/verify_source_only_changes.py <backup_root>`
+- `scripts/pool_sketch.h` and `scripts/pool_selftest.sh <file> <n>` — only if you add a pool (memory
+  rule): the sketch to copy, and the planted-bug test it must pass. The test builds the pool block
+  alone in a temporary directory; it touches no target code, input or report.
 
 When wrapper-provided validation commands are absent, also reuse:
 
 - `scripts/phase2_build_check.py <source_dir>` — build check only. Never pass `--run-fuzzer`: you
   never run the fuzzer; the harness runs the authoritative smoke after you finish
+
+## Round notes
+
+Each round starts a fresh session. One notes file, named in the prompt, carries your own notes to
+the next round of this trial. If the prompt names no notes file, skip this section. The file is
+outside the source tree: the rule against adding files covers the source tree, not this file.
+
+- **Read it first.** Before choosing hotspots (step 5), read what earlier rounds left. Do not redo
+  an idea a note marks as closed (NOT ALLOWED, or hypothesis exhausted) unless you say what changed,
+  for example its `hotspots.txt` row grew or a kept change rewrote the code around it.
+  Budget-deferred ideas are open.
+- **Trust the tree over the notes.** A change a note marks kept may be absent: the host can reject
+  a round after its session ends. When a note and the source tree or the current `hotspots.txt`
+  disagree, the tree and `hotspots.txt` are right.
+- **Update it after every change you try**, before starting the next one, not only at the end, so
+  a killed session still leaves notes. One short line per item:
+  - each change tried: function or hotspot, hypothesis/variant ID, and the idea;
+  - its result: kept, with your measured `speedup_vs_best`; reverted, with the measurement and why;
+    or NOT ALLOWED, with the change-check step that decided it;
+  - top `hotspots.txt` rows you did not attempt, and why;
+  - ideas deferred to a later round, with the next revision to try.
+- **No identifiers.** Never write the target's name, ARVO or OSS-Fuzz ids, bug ids, or CVE ids in
+  the notes. Describe code by file and function only. File paths relative to the source tree are
+  fine even when they contain the project's name, for example `<project>.c` or `include/<project>/`.
+- **One section per round, headed `Round N`**, with the round number the prompt gives, newest
+  first: put this round's section at the top. Every session of the round, a follow-up included,
+  writes to that `Round N` section; open it if it does not exist yet.
+- **Keep it concise.** Write only your own work and measurements, not logs or full change records.
+
+## Where fuzzing time goes
+
+This section says where to look. It allows nothing: every idea must still pass the change check,
+and "unsure" still means NOT ALLOWED. The reuse, algorithm, fixed-value, and memory rules below are
+the bullets in "Safety rules by kind of change"; step 5.2 says what a high `hotspots.txt` column
+points to.
+
+### Small inputs make constant costs matter
+
+Production code is tuned for big inputs. Fuzz inputs are often much smaller, and the same short
+work runs millions of times. How small varies: tuning-corpus medians in past campaigns ran from
+39 B to 21.6 KB, and 5 of 13 targets were over 500 B, so judge from the corpus sample (step 5.1).
+At small N, constants beat asymptotics: a hash map with a 64 KB zeroed bucket array, a seeded hash,
+and three allocations can lose ten-fold to a linear scan over twelve entries, and the crossover is
+often at N in the thousands. Fixed per-execution cost dominates too: with a 40-byte median, a
+change that helps only inputs over 1 KB is worth nothing, while removing a `calloc` + `memset` from
+per-input setup is worth a lot.
+
+### Five shapes that pay most
+
+Shapes a, b and e fall under the algorithm rule; c and d under the memory rule.
+
+**a. Cost that scales with capacity, not use.** A table sized for production, cleared in full on
+every input when eight entries were used:
+
+```c
+memset(t->buckets, 0, t->cap * sizeof *t->buckets);   /* before: O(capacity) per input */
+
+for (size_t i = 0; i < t->nused; i++)                 /* after: O(used), same contents */
+    t->buckets[t->used[i]] = (bucket_t){0};
+t->nused = 0;
+```
+
+Other forms: a generation counter checked on read instead of clearing, a dirty list, or
+grow-on-demand from a small start.
+
+**b. Heavy container at small N.** A tree, hash map, or skip list holding a handful of items, where
+a flat array with a linear scan, or small open addressing, gives the same answers. The usual safe
+form keeps the original above a size limit.
+
+**c. Per-call heap scratch buffer** replaced by an inline buffer that spills to the heap; `buf`
+must not escape the call (memory rule):
+
+```c
+_Alignas(16) char ibuf[512];                /* alignas(16) in C++ */
+int in = n <= 160;                          /* then head + n + gap <= 512; test n first */
+size_t gap = n + 16 > 32 ? n + 16 : 32;     /* max(32, n+16) poisoned before and after */
+size_t head = (gap + 15) & ~(size_t)15;     /* the object starts 16-aligned */
+char *buf = in ? ibuf + head : malloc(n);
+if (in) {
+    ASAN_POISON_MEMORY_REGION(ibuf, head);
+    ASAN_POISON_MEMORY_REGION(buf + n, sizeof ibuf - head - n);
+    memset(buf, 0xbe, n);                   /* ASan's malloc fill */
+}
+...
+if (in)  /* release your own poison; gcc builds keep it otherwise */
+    ASAN_UNPOISON_MEMORY_REGION(ibuf, sizeof ibuf);
+else
+    free(buf);
+```
+
+**d. Several allocations merged into one** (a header and its payload): only pieces the original
+frees together, each 16-byte aligned with max(32, n + 16) poisoned bytes around it and the `0xbe`
+fill (memory rule).
+
+**e. Repeated passes over the same buffer fused into one.** Fusing can move an access ahead of the
+validation that would have returned first, which can add or hide a crash, not just reorder errors.
+Error text may change; an error code or early return that a decision reads may not.
+
+### Candidate classes
+
+Ordered by typical yield. "Reject" names where the change check usually fails.
+
+1. **Algorithm or data structure**: shapes a–e above. An `inline` hint on a tiny hot helper changes
+   no behavior; it helps only if the helper has its own `hotspots.txt` row (it is not inlined yet).
+2. **Setup state rebuilt on every input**: config files, static certificates or keys, lookup
+   tables, canonical paths, environment strings, bundled blobs. Test: if you built it once and
+   returned it forever, could any input, or anything an earlier input left behind, change it? If
+   not, parse once and keep the result read-only, or serve a constant file from memory with the
+   same EOF, short-read, and error results. Reject: the input feeds it, or later code changes it.
+3. **Keys and session parameters generated per input** (keypairs, key-exchange parameters, test
+   credentials). Keys come out the same every time only if the generator is reseeded with the same
+   value before each generation. A seed set once gives a new key on every input in AFL++'s
+   persistent loop, and freezing it falls under the fixed-value rule. (In one past campaign, about
+   half of a reported speedup came from freezing a random generator's reseed.) Skipping a generation
+   also shifts what a shared generator returns next. Reject when the harness fuzzes key generation,
+   signing, verification, or their arithmetic (Scope rule 2). Tables precomputed for a fixed key are
+   reuse; a check on fuzzer data (MAC, signature, integrity) stays exactly as it is.
+4. **Time, randomness, and system calls** (`rand`, `getrandom`, `time`, `clock_gettime`, `getpid`,
+   `getenv`, hostname): caching a call that returns the same value every time is the reuse rule;
+   freezing one that changes is the fixed-value rule.
+5. **Memoizing a hot pure helper** called with few distinct arguments: a lookup table that is exact
+   for every value the input can produce, a map keyed on the full arguments, or a one-entry cache.
+   Reject: side effects someone reads, an unbounded key space, a key that leaves out anything the
+   result depends on (reuse rule), or callers that rely on the original's allocation or failure
+   behavior. A cached pointer where the original returned a fresh allocation can cause a double
+   free or hide a use-after-free, and failure paths are live (`allocator_may_return_null=1`).
+6. **Object reuse and pools**: repeated decoding of constant bytes, building large helper structs,
+   scratch objects of a fixed shape. Prefer static read-only objects or cloned prebuilt structs.
+   Reuse must keep ASan's reports; a pool is a suggestion with its own conditions (memory rule).
+7. **Sync and bookkeeping**: locks in a process that never creates a thread (check the harness and
+   library setup), `fsync`-style durability nobody reads back, tracing, metrics, diagnostic
+   formatting, network setup the harness already fakes. This is DOC removal at its plainest: remove
+   the work, keep every check and error branch around it. Reject: the lock guards state another
+   thread uses, or a failed write would take an error branch.
 
 ## Workflow
 
@@ -420,36 +652,91 @@ Persist a small `current_profile.json` recording the artifact dir plus the top `
 
 ### 5. Build the ranked hotspot working set (once)
 
-1. Take candidates from the **top rows of `hotspots.txt`**, in rank order. Each row is one
+Read the round notes first, when the prompt names a notes file (see "Round notes").
+
+1. **Know the target before ranking.** Read the harness's one-time setup and its per-input flow
+   (`LLVMFuzzerTestOneInput` or equivalent): what it hands the library, and where that comes from.
+   If you can see `projects/$OSS_FUZZ_PROJECT/build.sh` and the Dockerfile, read them (read-only)
+   for the flags, sanitizer, engine, and whether coverage is off globally. Find the input-size
+   bound: a harness cap or a format limit, else the engine cap (algorithm rule). Sample the fixed
+   corpus: file count, median and maximum size. Read `metadata.json` and the `hotspots.txt` header:
+   outside-target time (driver, harness, `afl-showmap`, loader) is a fixed cost that caps what any
+   change can show, and "5% in parsing" differs from "5% in parsing plus 22% in ASan".
+2. Take candidates from the **top rows of `hotspots.txt`**, in rank order. Each row is one
    target-source function. Its `caused%` is the share of all samples that function causes
    directly — its own code plus the sanitizer/coverage, std-library/third-party, allocator, libc and
    kernel work it triggers, but not the work of other target functions it calls — so it is the most
    a change confined to that function can save. The other columns split `caused%` by where the time
    lands (`self%`, `san/cov%`, `3rdp%`, `alloc%`, `libc%`, `kern%`, `other%`); `incl%` counts the
-   function anywhere on the call chain.
-2. The `ed` column says whether you can edit the row's file. `y`: it is in your tree and is a C/C++
-   source or header. `n`: the code lives in a generated file (`hotspots.json` gives the reason in
-   `edit_note`). Never edit a generated file; the next build regenerates it and your change silently
-   disappears. Find the function's real source in your tree and change it there, or change the
+   function anywhere on the call chain; `of-tgt%` is `caused%` as a share of target-attributed
+   samples. Inlined functions show under the non-inlined function that contains them. What a high
+   column points to (confirm in the source and `callgraph.txt` first):
+   - `alloc%`: many allocations per call. Look at fewer allocations, inline storage, merged
+     allocations or a pool at this call site (shapes c, d; each only under the memory rule's
+     conditions), never at the allocator. A project `malloc`/`strdup` wrapper whose row is nearly
+     all `alloc%` points to its callers that allocate per call.
+   - `san/cov%`: find the runtime function in `callgraph.txt`. `__asan_stack_malloc_*`: a local
+     whose address is taken gets an ASan fake stack frame on every call (our campaigns run with
+     `detect_stack_use_after_return=1`). Moving that buffer into a cold helper removes it; the
+     helper is a `fold_` function with both coverage attributes and `__attribute__((noinline))`.
+     An interceptor (`memcpy`, `strlen`, `strchr`, …) called per byte or on tiny inputs: call it
+     less often, or on whole chunks.
+   - `3rdp%`: std-library containers or vendored code you cannot edit: switch the container, or
+     call it less. `self%`: the function's own instructions, including AFL++'s inlined coverage
+     writes (`__afl_area_ptr`); running fewer edges, by an algorithm change or removed DOC code,
+     cuts both.
+   - `memset`, `calloc`, init/reset/clear/teardown rows near the top: capacity-proportional cost
+     (shape a). Container internals (`hash`, `rehash`, `bucket`, tree rotations) above the project's
+     own parsing: a container sized for inputs the fuzzer never sends (shape b).
+3. The `ed` column says whether you can edit the row's file. `y`: it is in your tree, is a C/C++
+   source or header, and is not gitignored; for code generated from a `.y`/`.l` input the row names
+   the checked-in generated file (such as `y.tab.c`). `n`: the code lives in a file you may not edit
+   — generated at build time, gitignored, a generator input, or protected (`hotspots.json` gives the
+   reason in `edit_note`). Never edit an `n` file; the host rejects the edit or the next build
+   regenerates it. Find the function's real source in your tree and change it there, or change the
    editable C/C++ code that calls it, includes it, or hands it data.
-3. A candidate — one row, or a group of rows that one change fixes together — needs a `caused%`
+4. A candidate — one row, or a group of rows that one change fixes together — needs a `caused%`
    (summed, for a group) at least as large as the keep bar of the acceptance gate in step 7 (about
    1%). A smaller row enters only as part of such a group. A row with high `incl%` but low `caused%`
-   is a wrapper; its cost is in the rows of the functions it calls.
-4. Use `children.txt` and `callgraph.txt` only to drill into a chosen candidate — who calls it,
+   is a wrapper; its cost is in the rows of the functions it calls. Group rows that share a cause:
+   the same per-character helper family, buffer pattern, subsystem, or file. When cost is spread
+   over a helper stack, plan one subsystem-level change, not several tiny ones. Also add candidates
+   that the shapes and classes in "Where fuzzing time goes" point to, even when their cost is split
+   across helpers or barely shows in one row; as a group they still need the bar.
+5. **Rank by expected cut in replay time** on the fixed corpus, not by raw `caused%`. Weight cost
+   paid on every execution above work only large inputs reach. Break ties by how easily build,
+   smoke, and timing can validate the change, then by confidence that it will not destabilize the
+   run. Within one subsystem, take the bigger win.
+6. Use `children.txt` and `callgraph.txt` only to drill into a chosen candidate — who calls it,
    what it calls, and the readers you need for the change check — and `flat.txt` for self-time
    detail. Do not rank from them: their top rows are wrappers (`LLVMFuzzerTestOneInput`, the
    top-level parse entry) and runtime code nobody can edit.
-5. Keep these out of your edit targets: functions in the harness or shared fuzz-only support code;
+7. **Read before judging.** For each candidate, read the full function (or the grouped helper
+   stack), trace at least two levels of callers, and read the key callees. Then answer:
+   - What does the code do?
+   - Are its inputs the same every time for a given fuzz input?
+   - Are they the same across inputs (setup state), or do they come from the input?
+   - Does its result decide anything, or is it thrown away? (The change check settles this.)
+   - Is its cost proportional to the input, or to a capacity chosen for production?
+   - At the N this corpus produces, is a simpler structure or algorithm faster?
+   - Can the work be removed, cached, done once, pooled, served from memory, or done by a cheaper
+     method?
+   - Is the cost split across adjacent helpers that one change should cover?
+
+   Skip a change the compiler already makes at the build's `-O` level, such as hoisting a loop
+   invariant or inlining a small static helper: it will time as noise.
+8. Keep these out of your edit targets: functions in the harness or shared fuzz-only support code;
    kernel, dynamic-loader, and system-library frames; sanitizer and coverage-runtime frames, in both
    C spellings (`__asan_*`, `__sanitizer_cov_*`) and C++-namespaced ones (`__asan::*`,
    `__sanitizer::*`, `__lsan::*`, `__ubsan::*`).
-6. Skip candidates that require harness edits, changes to shared harness support code, or
+9. Skip candidates that require harness edits, changes to shared harness support code, or
    non-source-file changes unless the user explicitly expands scope.
-7. Record each candidate with: exact source location, its `hotspots.txt` row (rank, `caused%`, the
-   dominant column), and its change record. Assign a hypothesis ID to the proposed way of removing
-   cost, and a separate variant ID to each concrete implementation. Record which cost each variant
-   should remove.
+10. Record each candidate with: exact source location, its `hotspots.txt` row (rank, `caused%`, the
+    dominant column), a representative caller chain from `children.txt` or `callgraph.txt`, and its
+    change record. Assign a hypothesis ID to the proposed way of removing cost, and a separate
+    variant ID to each concrete implementation. Record which cost each variant should remove. Top
+    rows you pass over, and why, go in the round notes when the prompt names one (see "Round
+    notes").
 
 ### 6. Anchor the baseline replay time (once)
 
@@ -471,10 +758,14 @@ do **not** build or time the untouched tree first.
 For each ranked hypothesis, in order, try an initial implementation and up to **two meaningful
 revisions** when justified by a concrete diagnosis, within the existing session deadline. A cycle
 is one implementation variant, not the entire hypothesis. Build/smoke repair attempts share this
-revision budget. Carry the ledger and spent budget into follow-up sessions; retries do not reset it.
-There is no requirement to spend all attempts when no credible alternative remains.
+revision budget; retries within the same round do not reset it. When the prompt names a notes file,
+keep the ledger and spent budget in this round's section of it, so a follow-up session in the same
+round picks them up. Each new round starts with a fresh variant budget: earlier rounds' sections are
+history, not spent budget. There is no requirement to spend all attempts when no credible
+alternative remains.
 
-For each variant:
+For each variant (when the prompt names a notes file, update it when the variant ends, whether
+kept, reverted, or NOT ALLOWED):
 
 1. Run the change check and write its record. If the verdict is NOT ALLOWED, do not apply the
    change; record why and move on.
@@ -552,7 +843,8 @@ hypotheses as budget deferred when a cap is reached. The replay acceptance gate 
 1. Do not edit harness-owned code, including shared fuzz-only support code or wrappers, unless the
    user explicitly expands scope.
 2. Do not remove or freeze the primitive the harness is directly fuzzing.
-3. Edit only C/C++ source and header files in the tree; never a generated file.
+3. Edit only C/C++ source and header files in the tree; never a gitignored or build-generated
+   file (`ed` = `n`).
 
 ## Completion Criteria
 
@@ -564,6 +856,9 @@ Finish only when all are true:
 4. the wrapper's smoke run, when one is provided, succeeds through the selected validation gate
 5. every change you tried has a change record, and every skipped, narrowed, or reverted
    implementation and every hypothesis stop reason is documented
+6. the round notes, when the prompt names a file, have this round's section covering every change
+   you tried, the top rows you did not attempt, and deferred ideas, with no target name and no ARVO,
+   OSS-Fuzz, bug or CVE ids
 
 ## Reporting
 

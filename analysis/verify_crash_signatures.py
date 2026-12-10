@@ -16,8 +16,12 @@ arm:
     finds credits the arm with discovering a bug the optimizer itself created.
 
 So each artifact is replayed against the binary live at its own timestamp, and
-kept only if its sanitizer signature matches the reference the PoC produces on
-the baseline binary.
+kept only if it crashes at the LOCATION of the reference the PoC produces on
+the baseline binary (top KEY_DEPTH frames, lib/crash_location.same_location --
+at least as strict as the old label + top frame). The
+sanitizer label is printed, never compared: a fold that moves a heap buffer to
+the stack or into a pool relabels the same bug (heap-buffer-overflow ->
+use-after-poison / stack-buffer-overflow / unknown-crash).
 
     python3 verify_crash_signatures.py --experiment-id online-24h-b1-wolfssl
     python3 verify_crash_signatures.py --experiment-id ... --apply
@@ -26,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -43,37 +46,45 @@ _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)
 
 import config
 from lib import afl, crash_classify
+from lib.crash_location import (KEY_DEPTH, MATCH, SHIFT_UNVERIFIED, CrashLocation,  # noqa: E402
+                                crash_location, match_location, same_location)
+from lib.live_binary import source_line_map
 from lib.provenance import experiment_image
 
-# Lowercase classes AND deadly signals (SEGV, BUS, FPE, ILL): "[a-z-]+" alone
-# never matched "AddressSanitizer: SEGV on unknown address". ABRT is left out
-# on purpose: FuzzBench's UBSAN_OPTIONS (handle_abort=2) makes every assert()
-# print an ASan ABRT report, and asserts are classified separately.
-_ASAN = re.compile(r"ERROR: AddressSanitizer: (?!ABRT\b)([A-Za-z][A-Za-z0-9_-]*)")
-_FRAME = re.compile(r"#\d+ 0x[0-9a-f]+ in ([A-Za-z_][A-Za-z0-9_:]*)")
-_RUNTIME = ("__asan", "__sanitizer", "__interceptor", "__lsan", "operator new",
-            "malloc", "free", "realloc", "calloc")
+# Is it the PoC's bug: the top KEY_DEPTH (3) frames, as
+# prework.verify.matches_reference decides it. (--apply rewrites found_bug and
+# time_to_bug_s from this.) The printed signature shows the top frame.
+DEPTH = KEY_DEPTH
+
+
+def location(out: str) -> CrashLocation | None:
+    """Crash location of a replay, or None for no crash.
+
+    An ASan-family report or a UBSan finding (FuzzBench bug builds: no stack,
+    located by its compiled-in file:line). ABRT is left out on purpose:
+    FuzzBench's UBSAN_OPTIONS (handle_abort=2) makes every assert() print an
+    ASan ABRT report, and asserts are classified separately.
+    """
+    loc = crash_location(out or "")
+    if loc is None or loc.kind == "ABRT":
+        return None
+    return loc
 
 
 def signature(out: str) -> str | None:
-    """(error kind, first non-runtime frame) -- the identity of a crash.
+    """"<label> at <first in-project frame>" for display; None for no crash.
 
+    The label is for the record only: compare locations with same_location.
     The top frames are sanitizer interceptors (``__asan_memcpy`` and friends),
     identical for every overflow, so the first PROJECT frame is what separates
-    one bug from another.
-
-    A UBSan finding (FuzzBench bug builds) has no "ERROR: AddressSanitizer"
-    line and no stack; its identity is "ubsan:<check>:<file>:<line>"
-    (crash_classify.ubsan_identity).
+    one bug from another. A UBSan finding's label is its full identity
+    "ubsan:<check>:<file>:<line>" (crash_classify.ubsan_identity).
     """
-    kind = _ASAN.search(out)
-    if not kind:
-        ub = crash_classify.ubsan_identity(out)
-        return ub["signature"] if ub else None
-    for fn in _FRAME.findall(out):
-        if not fn.startswith(_RUNTIME):
-            return f"{kind.group(1)}:{fn}"
-    return kind.group(1)
+    loc = location(out)
+    if loc is None:
+        return None
+    ub = crash_classify.ubsan_identity(out) if loc.kind.startswith("ubsan:") else None
+    return f"{ub['signature'] if ub else loc.kind} at {loc.signature(1)}"
 
 
 def replay(image: str, bin_dir: Path, fuzz_target: str, testcase: Path,
@@ -95,7 +106,8 @@ def replay(image: str, bin_dir: Path, fuzz_target: str, testcase: Path,
                # our linkage, not the target: disabling this one option
                # reconciles our assimp build with the upstream reference on
                # 3042/3042 artifacts, and OSS-Fuzz's own runner disables it too.
-               "-e", "ASAN_OPTIONS=detect_leaks=0:alloc_dealloc_mismatch=0",
+               # + fast_unwind_on_malloc=0 (crash_classify.ASAN_REPLAY_OPTIONS).
+               "-e", f"ASAN_OPTIONS={crash_classify.ASAN_REPLAY_OPTIONS}",
                # FuzzBench's UBSAN_OPTIONS + symbolize=1: a FuzzBench bug build
                # reports UBSan exactly as under afl-fuzz, and symbolize=1 keeps
                # ASan frame names (UBSAN_OPTIONS' symbolize=0 would strip them).
@@ -158,10 +170,11 @@ def main() -> int:
         online_dir = exp_dir / "optimized" / "online"
         poc = exp_dir / "poc" / "poc_input"
 
-        ref = signature(replay(image, baseline_bin, fuzz_target, poc, args.cpu))
-        print(f"\n=== {exp_dir.name} ===\n  reference signature (PoC on baseline): {ref}")
-        if not ref:
-            print("  cannot establish a reference; skipping")
+        ref_out = replay(image, baseline_bin, fuzz_target, poc, args.cpu)
+        ref = location(ref_out)
+        print(f"\n=== {exp_dir.name} ===\n  reference (PoC on baseline): {signature(ref_out)}")
+        if not ref or not ref.frames:
+            print("  cannot establish a reference location; skipping")
             continue
 
         for arm in ("baseline", "optimized"):
@@ -173,7 +186,7 @@ def main() -> int:
                 arts = afl.collect_crashes(trial / "afl_out" / "default" / "crashes")
                 if not arts:
                     continue
-                kept, rejected = [], []
+                kept, rejected, unverified = [], [], []
                 for a in arts:
                     path = next(iter(
                         (trial / "afl_out" / "default").glob(f"crashes*/{a['artifact']}")), None)
@@ -186,13 +199,20 @@ def main() -> int:
                             a["timestamp_s"], baseline_bin)
                     else:
                         b, label = baseline_bin, "baseline"
-                    sig = signature(replay(image, b, fuzz_target, path, args.cpu))
-                    (kept if sig == ref else rejected).append((a, sig, label))
+                    out = replay(image, b, fuzz_target, path, args.cpu)
+                    result = match_location(location(out), ref, DEPTH,
+                                            a_lines=source_line_map(b, fuzz_target))
+                    # A fold-helper crash whose call site has no diff to place
+                    # it: listed apart, never kept nor rejected silently.
+                    (kept if result == MATCH else unverified if result == SHIFT_UNVERIFIED
+                     else rejected).append((a, signature(out), label))
                 ttb = crash_classify.trial_time_to_bug(
                     [{"timestamp_s": k[0]["timestamp_s"], "artifact": k[0]["artifact"],
                       "crash_type": "crash"} for k in kept], meta.get("duration_seconds"))
                 note = "" if not rejected else "  rejected: " + ", ".join(
                     f"{s or 'no-crash'}@{lab}" for _, s, lab in rejected)
+                if unverified:
+                    note += f"  fold shift unverified: {len(unverified)}"
                 print(f"  {arm:9} {trial.name}: {len(kept)}/{len(arts)} match"
                       f"  ttb={'-' if ttb is None else f'{ttb:.1f}s'}{note}")
                 if args.apply:
@@ -205,6 +225,7 @@ def main() -> int:
                         ct, meta.get("duration_seconds"))
                     meta["time_to_bug_s"] = ttb
                     meta["crash_signatures_verified"] = True
+                    meta["crash_signatures_shift_unverified"] = len(unverified)
                     (trial / "metadata.json").write_text(json.dumps(meta, indent=2))
     return 0
 

@@ -13,15 +13,19 @@ target. Comparing raw counts across arms measures the number of restarts.
 
 Identity used here
 ------------------
-A crash is identified by its sanitizer report, not by the input that produced it:
+A crash is identified by WHERE its sanitizer report says it fired, not by the
+input that produced it and not by the label:
 
-  ``(error kind, top N non-runtime frames)``
+  ``top N in-project frames of the crash stack`` (lib/crash_location)
 
 The top frames are sanitizer interceptors (``__asan_memcpy`` and friends),
-identical for every overflow, so they are dropped. Kinds are normalised --
-a fold that shifts allocation layout can make ASan trip ``use-after-poison``
-where the baseline reports ``heap-use-after-free`` at the same frame; that is one
-bug reported by two checks, not two bugs.
+identical for every overflow, so they are dropped, as are libc/libc++ frames.
+The label (heap-buffer-overflow, use-after-poison, ...) is reported per bug and
+never splits one: a fold that moves a heap buffer into inline stack storage
+with a poisoned tail, merges allocations, or pools them, makes the same bug
+report use-after-poison, stack-buffer-overflow or unknown-crash -- and even on
+one binary, AFL++'s poisoned input buffer gives one over-read two labels
+depending on whether it reads the input or a copy of it.
 
 The report used is the one from replaying the artifact on the BASELINE
 binary, for both arms. The optimized arm's binaries differ per trial and per
@@ -36,8 +40,9 @@ merges different call paths into the same bug (can under-count), 3 frames splits
 one bug reached two ways (can over-count). The truth is bracketed by them.
 
 UBSan findings (FuzzBench type:bug builds) carry no stack under
-print_stacktrace=0; they are identified as ``(ubsan:<check>, [<file>:<line>])``
--- see lib/crash_classify.ubsan_identity.
+print_stacktrace=0; they are located by their compiled-in ``<file>:<line>``
+-- see lib/crash_classify.ubsan_identity. Asserts are keyed
+``assert:<file>:<line>`` and counted only with --count-asserts.
 
 Content-hash de-duplication is reported alongside as a lower bound on the
 restart effect: identical bytes re-saved after a relaunch are unambiguously the
@@ -51,7 +56,6 @@ import argparse
 import collections
 import hashlib
 import json
-import re
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -66,37 +70,28 @@ _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)
 
 import config
 import verify_crash_signatures as V
-from cross_check_bugs import _KIND_ALIAS, confirm_gap, warn_if_asserts_invisible
+from cross_check_bugs import confirm_gap, warn_if_asserts_invisible
 from lib import afl
-from lib.crash_classify import assert_crash_site, ubsan_identity
+from lib.crash_classify import assert_crash_site
+from lib.crash_location import KEY_DEPTH
+
+# Frames the OPTIMIZER inserted (fold_*) never enter the key: lib/crash_location
+# drops them. The fold contract requires every inserted function to be named
+# fold_* (the AFL_LLVM_DENYLIST depends on it), so a fold_ frame is by
+# construction not original target code -- it is the optimizer's own helper
+# that the surrounding code was moved into. Keying bug identity on it makes the
+# SAME defect look different between arms: yara's optimized arm scored a third
+# "bug" at fold_skip_wide_chars that is the wide_string_fits_in_pe overread
+# relocated into a helper, inflating the optimized arm by one. Whether a fold
+# INTRODUCED a bug is a separate question, answered by cross_check_bugs
+# replaying on the other arm's binary -- not by the stack.
 from lib.provenance import experiment_image
-
-# Lowercase classes AND deadly signals (SEGV, BUS, FPE, ILL): "[a-z-]+" alone
-# never matched "AddressSanitizer: SEGV on unknown address". ABRT is left out
-# on purpose: FuzzBench's UBSAN_OPTIONS (handle_abort=2) makes every assert()
-# print an ASan ABRT report, and asserts are classified separately.
-_ASAN = re.compile(r"ERROR: AddressSanitizer: (?!ABRT\b)([A-Za-z][A-Za-z0-9_-]*)")
-_FRAME = re.compile(r"#\d+ 0x[0-9a-f]+ in ([A-Za-z_][A-Za-z0-9_:]*)")
-_RUNTIME = ("__asan", "__sanitizer", "__interceptor", "__lsan", "operator new",
-            "malloc", "free", "realloc", "calloc")
-
-# Frames the OPTIMIZER inserted. The fold contract requires every inserted
-# function to be named fold_* (the AFL_LLVM_DENYLIST depends on it), so a fold_
-# frame is by construction not original target code -- it is the optimizer's own
-# helper that the surrounding code was moved into. Keying bug identity on it
-# makes the SAME defect look different between arms: yara's optimized arm scored
-# a third "bug" at fold_skip_wide_chars that is the wide_string_fits_in_pe
-# overread relocated into a helper, inflating the optimized arm by one.
-# Attribute to the nearest real frame instead. Whether a fold INTRODUCED a bug is
-# a separate question, answered by cross_check_bugs replaying on the other arm's
-# binary -- not by the stack.
-_OPTIMIZER_INSERTED = ("fold_",)
 
 
 
 
 def abort_identity(out: str):
-    """(kind, [site]) for a crash that aborts WITHOUT a sanitizer report.
+    """("assert", ["assert:<site>"]) for a crash that aborts WITHOUT a sanitizer report.
 
     An assertion failure is a real, reachable abort -- AFL records it as sig:06
     and it reproduces on the upstream build -- but it is not a memory-safety
@@ -106,41 +101,29 @@ def abort_identity(out: str):
     caller can report them separately and deliberately.
     """
     site = assert_crash_site(out)
-    return ("assert", [site]) if site else (None, [])
+    return ("assert", [f"assert:{site}"]) if site else (None, [])
 
 
-def report_identity(out: str, depth: int = 3):
-    """(kind, [top non-runtime frames]) from a sanitizer report.
+def report_identity(out: str, depth: int = KEY_DEPTH):
+    """(label, [top in-project frames]) from a sanitizer report.
 
-    UBSan (FuzzBench bug builds, print_stacktrace=0) prints no stack, so its
-    identity is ("ubsan:<check>", ["<file>:<line>"]) and the 1-frame and 3-frame
-    granularities coincide. Stable for one binary; an optimizer edit to the
-    same file shifts the line, which is why bugs are keyed on the baseline
-    replay (see one()).
+    The frames are the location key (lib/crash_location: ``func@file``, or a
+    UBSan finding's ``<file>:<line>`` -- FuzzBench bug builds print no stack, so
+    its 1-frame and 3-frame granularities coincide). They are the identity; the
+    label is reported only. Stable for one binary; an optimizer edit to the same
+    file shifts lines and can move frames, which is why bugs are keyed on the
+    baseline replay (see one()). (None, []) for no report or an ABRT (asserts:
+    abort_identity).
     """
-    m = _ASAN.search(out)
-    if not m:
-        ub = ubsan_identity(out)
-        if ub:
-            return ub["kind"], [ub["location"]]
+    loc = V.location(out)
+    if loc is None:
         return None, []
-    kind = _KIND_ALIAS.get(m.group(1), m.group(1))
-    frames = [f for f in _FRAME.findall(out)
-              if not f.startswith(_RUNTIME) and not f.startswith(_OPTIMIZER_INSERTED)]
-    return kind, frames[:depth]
+    return loc.kind, list(loc.key(depth))
 
 
-def split_signature(sig: str):
-    """(kind, [frame]) from a cross_check signature -- the baseline's, so stable.
-
-    "ubsan:<check>:<file>:<line>" -> ("ubsan:<check>", ["<file>:<line>"]);
-    otherwise "<kind>:<rest>" -> ("<kind>", ["<rest>"]).
-    """
-    head, _, rest = sig.partition(":")
-    if head == "ubsan":
-        check, _, rest = rest.partition(":")
-        head = f"ubsan:{check}"
-    return head, ([rest] if rest else [])
+def split_signature(sig):
+    """(label, [frames]) from a cross_check Crash -- the baseline's, so stable."""
+    return sig.label, list(sig.key)
 
 
 def identify(image, bin_dir, target, path, cpu, tries):
@@ -256,15 +239,35 @@ def main() -> int:
             # line, rather than silently discarding them as non-reproducers.
             asserts = [r for r in reproduced if r[5] == "assert"]
             live = [r for r in reproduced if r[5] != "assert" or args.count_asserts]
+            # A sanitizer report with no symbolized in-project frame is at no
+            # known place: reported on its own line, never lumped into one bug.
+            unlocated = [r for r in live if not r[6]]
+            live = [r for r in live if r[6]]
             assert_sites = collections.Counter(
-                (r[6][0] if r[6] else "?") for r in asserts)
+                (r[6][0].removeprefix("assert:") if r[6] else "?") for r in asserts)
             assert_trials = len({r[1] for r in asserts})
+            # Keyed on LOCATION only; the labels seen there are reported per bug.
             by1 = collections.defaultdict(list)
             by3 = collections.defaultdict(list)
             for _, trial, name, ts, digest, kind, frames, _, _ in live:
-                by1[(kind, tuple(frames[:1]))].append((ts, trial))
-                by3[(kind, tuple(frames[:3]))].append((ts, trial))
+                by1[tuple(frames[:1])].append((ts, trial, kind))
+                by3[tuple(frames[:3])].append((ts, trial, kind))
             digests = {r[4] for r in live}
+
+            def bug_rows(groups):
+                return sorted(
+                    ({"signature": "<-".join(fr) or "?",
+                      "labels": dict(collections.Counter(k for _, _, k in v).most_common()),
+                      "artifacts": len(v),
+                      "trials": len({t for _, t, _ in v}),
+                      "first_seen_s": min(ts for ts, _, _ in v),
+                      # per-trial FIRST detection, so a bug's spread across
+                      # replicates is visible rather than collapsed to a count.
+                      "per_trial_first_s": {
+                          t: min(ts for ts, tt, _ in v if tt == t)
+                          for t in sorted({t for _, t, _ in v})}}
+                     for fr, v in groups.items()),
+                    key=lambda d: -d["artifacts"])
             summary[arm] = {
                 "artifacts_raw": len(rs),
                 "poc_crash": len(live),
@@ -273,38 +276,19 @@ def main() -> int:
                 "assert_sites": dict(assert_sites),
                 "reproduced_own_binary": len(own_ok),
                 "reproduced_on_baseline": len(reproduced),
+                "unlocated": len(unlocated),
                 "non_reproducing": len(rs) - len(own_ok),
                 # Crash on the folded binary, not on the baseline: the optimizer
                 # made them. Listed for the paper, excluded from every bug count.
                 "introduced": [
                     {"trial": r[1], "artifact": r[2], "t_s": r[3],
-                     "signature": f"{r[7]}:{'<-'.join(r[8][:1]) or '?'}"}
+                     "signature": "<-".join(r[8][:1]) or "?", "label": r[7]}
                     for r in sorted(introduced, key=lambda r: r[3])],
                 "unique_by_content": len(digests),
                 "unique_bugs_1frame": len(by1),
                 "unique_bugs_3frame": len(by3),
-                "bugs": sorted(
-                    ({"signature": f"{k}:{'<-'.join(fr) or '?'}",
-                      "artifacts": len(v),
-                      "trials": len({t for _, t in v}),
-                      "first_seen_s": min(ts for ts, _ in v),
-                      # per-trial FIRST detection, so a bug's spread across
-                      # replicates is visible rather than collapsed to a count.
-                      "per_trial_first_s": {
-                          t: min(ts for ts, tt in v if tt == t)
-                          for t in sorted({t for _, t in v})}}
-                     for (k, fr), v in by1.items()),
-                    key=lambda d: -d["artifacts"]),
-                "bugs_3frame": sorted(
-                    ({"signature": f"{k}:{'<-'.join(fr) or '?'}",
-                      "artifacts": len(v),
-                      "trials": len({t for _, t in v}),
-                      "first_seen_s": min(ts for ts, _ in v),
-                      "per_trial_first_s": {
-                          t: min(ts for ts, tt in v if tt == t)
-                          for t in sorted({t for _, t in v})}}
-                     for (k, fr), v in by3.items()),
-                    key=lambda d: -d["artifacts"]),
+                "bugs": bug_rows(by1),
+                "bugs_3frame": bug_rows(by3),
             }
             # Campaigns run 9 or 10 trials per arm; count them, do not assume.
             summary[arm]["n_trials"] = len(list((exp / arm).glob("trial_*")))
@@ -322,20 +306,26 @@ def main() -> int:
                       f"({'counted as bugs' if args.count_asserts else 'NOT counted as bugs'}): {sites}")
             if s["non_reproducing"]:
                 print(f"  {'':9} + {s['non_reproducing']:5} did not reproduce on the binary that found them")
+            if s["unlocated"]:
+                print(f"  {'':9} + {s['unlocated']:5} crashed with no symbolized in-project frame "
+                      "(no location; not counted as bugs)")
             if s["introduced"]:
-                sigs = collections.Counter(x["signature"] for x in s["introduced"])
+                sigs = collections.Counter(f"{x['label']} at {x['signature']}"
+                                           for x in s["introduced"])
                 print(f"  {'':9} + {len(s['introduced']):5} INTRODUCED (crash on the folded binary only, "
                       f"not counted): " + ", ".join(f"{k} x{v}" for k, v in sigs.most_common(3)))
 
         allbugs = sorted({b["signature"] for a in summary for b in summary[a]["bugs"]})
-        print(f"\n  {'distinct bug (kind:top frame)':50} {'baseline':>18} {'optimized':>18}")
+        print(f"\n  {'distinct bug (top frame)':50} {'baseline':>18} {'optimized':>18}  labels")
         print(f"  {'':50} {'trials  first':>18} {'trials  first':>18}")
         for sig in allbugs:
-            cell = []
+            cell, labels = [], collections.Counter()
             for arm in ("baseline", "optimized"):
                 b = next((x for x in summary[arm]["bugs"] if x["signature"] == sig), None)
                 cell.append(f"{b['trials']}/{summary[arm]['n_trials']}  {b['first_seen_s']/3600:5.1f}h" if b else "   -        -")
-            print(f"  {sig[:50]:50} {cell[0]:>18} {cell[1]:>18}")
+                labels.update(b["labels"] if b else {})
+            print(f"  {sig[:50]:50} {cell[0]:>18} {cell[1]:>18}  "
+                  + ", ".join(f"{k} x{v}" for k, v in labels.most_common()))
         out_all[exp.name] = summary
 
     if args.json_out:

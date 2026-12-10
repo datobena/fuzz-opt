@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import time
 
 import pytest
 
@@ -454,3 +456,241 @@ def test_active_scope_status_ignores_history_and_successful_report(tmp_path):
     assert active_rejection(report)['violations'] == ['bad']
     report.write_text('broken')
     assert active_rejection(report)['ok'] is False
+
+
+# --- upstream source only: gitignored files are build outputs -------------------
+def _ignored_tree(tree):
+    (tree / 'lib').mkdir()
+    (tree / 'lib/.gitignore').write_text('lexer.c\nout/\n')
+    (tree / 'lib/lexer.c').write_text('int yylex(void) { return 0; }\n')   # flex output
+    (tree / 'lib/lexer.l').write_text('%%\n')
+    (tree / 'lib/parse.c').write_text('int parse(void) { return 0; }\n')
+    (tree / 'lib/out').mkdir()
+    (tree / 'lib/out/built.c').write_text('int built;\n')
+    (tree / '.gitignore').write_text('ignored/\n*.gen.c\n!keep.gen.c\n')
+    (tree / 'a.gen.c').write_text('int a;\n')
+    (tree / 'keep.gen.c').write_text('int keep;\n')
+    return tree
+
+
+def test_gitignored_source_is_protected_and_the_violation_says_why(tree):
+    _ignored_tree(tree)
+    g = SourceScopeGuard(tree, harness='fuzz/target.c')
+    try:
+        assert {'lib/parse.c', 'keep.gen.c', 'library.c'} <= g.allowed
+        assert g.ignored == {'lib/lexer.c', 'lib/out/built.c', 'a.gen.c'}
+        assert not g.ignored & g.allowed
+        (tree / 'lib/lexer.c').write_text('int yylex(void) { return 1; }\n')
+        with pytest.raises(SourceScopeViolation,
+                           match=r'lib/lexer.c: protected file content modified \(generated or '
+                                 r'gitignored file.*cannot be edited\)'):
+            g.validate()
+        g.restore()
+        os.utime(tree / 'lib/lexer.c', ns=(1, 1))
+        with pytest.raises(SourceScopeViolation,
+                           match=r'lib/lexer.c: protected timestamp changed \(generated or gitignored'):
+            g.validate()
+        g.restore()
+        # The generator input stays protected too, timestamps included.
+        os.utime(tree / 'lib/lexer.l', ns=(1, 1))
+        with pytest.raises(SourceScopeViolation, match='lib/lexer.l: protected timestamp'):
+            g.validate()
+        g.restore()
+        (tree / 'lib/parse.c').write_text('int parse(void) { return 1; }\n')
+        g.validate()
+    finally:
+        g.close()
+
+
+def test_a_file_the_trees_own_git_tracks_stays_source_even_if_ignored(tree):
+    _ignored_tree(tree)
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 'b', 'GIT_AUTHOR_EMAIL': 'b@b',
+           'GIT_COMMITTER_NAME': 'b', 'GIT_COMMITTER_EMAIL': 'b@b'}
+    for cmd in (['init', '-q'], ['add', '-f', 'lib/lexer.c'], ['commit', '-qm', 't']):
+        subprocess.run(['git', *cmd], cwd=tree, check=True, capture_output=True, env=env)
+    g = SourceScopeGuard(tree, harness='fuzz/target.c')
+    try:
+        assert 'lib/lexer.c' in g.allowed and 'lib/lexer.c' not in g.ignored
+        assert 'a.gen.c' in g.ignored                      # ignored and untracked
+    finally:
+        g.close()
+
+
+def test_ignore_judgement_uses_only_the_trees_files_and_never_writes_it(tree, tmp_path, monkeypatch):
+    _ignored_tree(tree)
+    home = tmp_path / 'home'
+    (home / '.config/git').mkdir(parents=True)
+    (home / '.config/git/ignore').write_text('*.c\n')
+    (home / '.gitconfig').write_text(f'[core]\n\texcludesFile = {home}/.config/git/ignore\n')
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('GIT_DIR', str(tmp_path / 'elsewhere'))
+    before = sorted(p.relative_to(tree).as_posix() for p in tree.rglob('*'))
+    g = SourceScopeGuard(tree, harness='fuzz/target.c')
+    try:
+        assert 'library.c' in g.allowed and 'lib/parse.c' in g.allowed
+        assert g.ignored == {'lib/lexer.c', 'lib/out/built.c', 'a.gen.c'}
+    finally:
+        g.close()
+    assert sorted(p.relative_to(tree).as_posix() for p in tree.rglob('*')) == before
+
+
+def test_editable_files_is_the_guards_own_verdict(tree):
+    from lib.source_scope import editable_files
+    _ignored_tree(tree)
+    (tree / 'config.h').write_text('#define X 1\n')
+    listed = editable_files(tree, harness=tree / 'fuzz/target.c', exclude_globs=('odd_helper.c',))
+    g = SourceScopeGuard(tree, harness=tree / 'fuzz/target.c', exclude_globs=('odd_helper.c',))
+    try:
+        assert set(listed['editable']) == g.allowed
+        assert set(listed['ignored']) == g.ignored
+    finally:
+        g.close()
+
+
+def test_unjudgeable_ignore_rules_fail_closed(tree, monkeypatch):
+    from lib import source_scope
+    real = source_scope.subprocess.run
+
+    def broken(cmd, *a, **k):
+        if 'check-ignore' in cmd:
+            raise OSError('git missing')
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(source_scope.subprocess, 'run', broken)
+    with pytest.raises(SourceScopeViolation, match='cannot judge which files .gitignore ignores'):
+        SourceScopeGuard(tree, harness='fuzz/target.c')
+
+
+# --- builds compile the pristine tree plus the recorded diff, nothing else ---------
+@pytest.fixture
+def pristine(tree, tmp_path):
+    """The experiment's pristine copy; the live tree carries an earlier kept fold."""
+    p = tmp_path / 'pristine' / 'project'
+    shutil.copytree(tree, p, symlinks=True)
+    for rel in ('build.sh', 'library.c', 'odd_helper.c'):
+        os.utime(p / rel, ns=(1_000_000_000_000_000_000, 1_000_000_000_000_000_000))
+    (tree / 'library.c').write_text('int library(void) { return 2; }\n')     # earlier round
+    return p
+
+
+def _independent_apply(pristine_dir, diff_text, dest):
+    shutil.copytree(pristine_dir, dest, symlinks=True)
+    patch = dest.parent / 'recorded.diff'
+    patch.write_text(diff_text)
+    r = subprocess.run(['patch', '-p1', '--fuzz=0', '-s', '-i', str(patch)], cwd=dest,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _same_files(a, b):
+    from lib import recorded_tree
+    return recorded_tree.content_differences(a, b) == []
+
+
+def test_broker_build_tree_is_pristine_plus_recorded_diff(tree, pristine, tmp_path, monkeypatch):
+    from sandbox import broker
+    g = SourceScopeGuard(tree, harness='fuzz/target.c', pristine_dir=pristine)
+    try:
+        (tree / 'library.c').write_text('int library(void) { return 3; }\n')   # this round
+        ctx = broker.BrokerContext(image='img', source_dir=str(tree), out_dir='/out',
+            corpus_dir='/corpus', fuzz_target='target', project='project', cpu=0,
+            source_guard=g, audit_log=str(tmp_path / 'audit.log'))
+        seen = {}
+        def build(c):
+            built = Path(c.build_source_dir)
+            assert built.name == tree.name and built != tree
+            audit = (tmp_path / 'audit.log').read_text()
+            diff = audit.split('===== build_recorded_diff', 1)[1].split('=====\n', 1)[1]
+            _independent_apply(pristine, diff.rstrip('\n') + '\n', tmp_path / 'indep' / 'project')
+            assert _same_files(built, tmp_path / 'indep' / 'project')
+            assert (built / 'library.c').read_text() == 'int library(void) { return 3; }\n'
+            # Untouched files keep the PRISTINE timestamps; the patched file is fresh.
+            assert (built / 'build.sh').stat().st_mtime_ns == (pristine / 'build.sh').stat().st_mtime_ns
+            assert (built / 'library.c').stat().st_mtime > time.time() - 60
+            seen['tree'] = built
+            return True, 'built'
+        monkeypatch.setattr(broker, '_run_build_snapshot', build)
+        assert broker._run_build(ctx)[0]
+        assert seen['tree'].exists()                    # kept until the session ends
+        assert not list(seen['tree'].parent.parent.glob('candidate-*'))   # snapshot dropped
+    finally:
+        g.close()
+
+
+def test_a_recorded_diff_that_does_not_apply_fails_the_build_without_fallback(
+        tree, pristine, monkeypatch):
+    from sandbox import broker
+    from lib import source_scope
+    g = SourceScopeGuard(tree, harness='fuzz/target.c', pristine_dir=pristine)
+    try:
+        (tree / 'library.c').write_text('int library(void) { return 3; }\n')
+        monkeypatch.setattr(source_scope.SourceScopeGuard, 'recorded_diff',
+                            lambda self, c: 'diff --git a/library.c b/library.c\n--- a/library.c\n'
+                                            '+++ b/library.c\n@@ -1 +1 @@\n-int nope;\n+int x;\n')
+        ctx = broker.BrokerContext(image='img', source_dir=str(tree), out_dir='/out',
+            corpus_dir='/corpus', fuzz_target='target', project='project', cpu=0, source_guard=g)
+        monkeypatch.setattr(broker, '_run_build_snapshot', lambda c: pytest.fail('must not build'))
+        ok, message = broker._run_build(ctx)
+        assert not ok and 'BUILD REFUSED' in message and 'does not apply' in message
+    finally:
+        g.close()
+
+
+def _optimize_with_pristine(monkeypatch, tree, tmp_path, agent, build, pristine_dir):
+    import phase2_setup as p
+    monkeypatch.setattr(p, '_stage_project_fuzz_support', lambda *a: None)
+    monkeypatch.setattr(p, '_prebuild_phase2_corpus_and_profile', lambda *a: True)
+    monkeypatch.setattr(p, '_find_harness_source', lambda *a: 'fuzz/target.c')
+    monkeypatch.setattr(p, '_invoke_agent_capture', agent)
+    return p.optimize_and_build(str(tree), 'target', str(tmp_path / 'diff'),
+        project='project', build_fn=build, max_attempts=1, codex_extra_env={'dummy': 'yes'},
+        pristine_dir=str(pristine_dir))
+
+
+def test_round_records_every_byte_and_builds_only_the_record(tree, pristine, tmp_path, monkeypatch):
+    _ignored_tree(tree)
+    _ignored_tree(pristine)
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 'b', 'GIT_AUTHOR_EMAIL': 'b@b',
+           'GIT_COMMITTER_NAME': 'b', 'GIT_COMMITTER_EMAIL': 'b@b'}
+    # An in-tree repo that tracks the ignored lexer.c, shipped in both copies.
+    for cmd in (['init', '-q'], ['add', '-f', 'lib/lexer.c'], ['commit', '-qm', 't']):
+        subprocess.run(['git', *cmd], cwd=tree, check=True, capture_output=True, env=env)
+    shutil.copytree(tree / '.git', pristine / '.git', symlinks=True)
+    diff_dir = tmp_path / 'diff'
+    def agent(*a, **k):
+        (tree / 'lib/lexer.c').write_text('int yylex(void) { return 9; }\n')   # tracked, ignored
+        (tree / 'lib/parse.c').write_text('int parse(void) { return 9; }\n')
+        return {'ok': True, 'timed_out': False, 'stdout': 'done', 'stderr': ''}
+    checked = []
+    def build():
+        recorded = (diff_dir / 'candidate_cumulative.diff').read_text()
+        assert 'a/library.c b/library.c' in recorded and 'a/lib/lexer.c b/lib/lexer.c' in recorded
+        _independent_apply(pristine, recorded, tmp_path / 'indep' / 'project')
+        assert _same_files(tree, tmp_path / 'indep' / 'project')
+        assert (tree / 'build.sh').stat().st_mtime_ns == (pristine / 'build.sh').stat().st_mtime_ns
+        (tree / 'generated.o').write_text('object')
+        checked.append(True)
+        return True, 'built'
+    assert _optimize_with_pristine(monkeypatch, tree, tmp_path, agent, build, pristine)
+    assert checked == [True]
+    round_diff = (diff_dir / 'optimization.diff').read_text()
+    # vs the ROUND's baseline: this round's two files, not the earlier kept fold.
+    assert 'a/lib/lexer.c b/lib/lexer.c' in round_diff and 'a/lib/parse.c b/lib/parse.c' in round_diff
+    assert 'library.c' not in round_diff
+    assert 'lib/lexer.c' in (diff_dir / 'changes_summary.txt').read_text()
+    # The agent's candidate (with its own timestamps) is back; build output is gone.
+    assert (tree / 'lib/parse.c').read_text() == 'int parse(void) { return 9; }\n'
+    assert not (tree / 'generated.o').exists()
+
+
+def test_round_build_refused_when_its_record_does_not_apply(tree, pristine, tmp_path, monkeypatch):
+    from lib import source_scope
+    monkeypatch.setattr(source_scope.SourceScopeGuard, 'recorded_diff',
+                        lambda self, c: 'diff --git a/x.c b/x.c\n--- a/x.c\n+++ b/x.c\n'
+                                        '@@ -1 +1 @@\n-a\n+b\n')
+    def agent(*a, **k):
+        (tree / 'library.c').write_text('int library(void) { return 4; }\n')
+        return {'ok': True, 'timed_out': False, 'stdout': 'done', 'stderr': ''}
+    assert not _optimize_with_pristine(monkeypatch, tree, tmp_path, agent,
+                                       lambda: pytest.fail('must not build'), pristine)
+    assert 'BUILD REFUSED' in (tmp_path / 'diff' / 'build_log_0.txt').read_text()
+    assert (tree / 'library.c').read_text() == 'int library(void) { return 4; }\n'

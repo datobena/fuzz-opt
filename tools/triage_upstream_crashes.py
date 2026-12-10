@@ -16,11 +16,13 @@ Evidence policy (per manifest entry in the experiment):
    also reads the ``crashes.<ts>`` archives AFL leaves on every resume) is
    replayed on it, up to ``--tries`` times until it crashes, under the kind's
    own sanitizer options with ``symbolize=1``. Its key is
-   ``dedupe_key(report)`` = ``(sanitizer kind, top 3 non-runtime frames of the
-   crash stack)``. A folded binary inlines and moves frames, so keying on the
-   binary that FOUND an optimized-arm crash would split one bug into an
-   "optimized-only" key -- a false headline. This is what
-   ``analysis/dedup_crashes.py`` does too.
+   ``dedupe_key(report)`` = the crash LOCATION, the top 3 in-project frames of
+   the crash stack (lib/crash_location). The sanitizer label is reported per
+   key and never splits one: a fold that moves a buffer to the stack or into
+   a pool turns one bug's heap-buffer-overflow into use-after-poison. A folded
+   binary inlines and moves frames, so keying on the binary that FOUND an
+   optimized-arm crash would split one bug into an "optimized-only" key -- a
+   false headline. This is what ``analysis/dedup_crashes.py`` does too.
 2. A single run is ``crash`` (nonzero exit with a parsable sanitizer report),
    ``clean`` (exit 0), ``unparsed`` (nonzero exit, no parsable report) or
    ``infra`` (docker/loader failure, missing binary or library -- exit
@@ -30,8 +32,10 @@ Evidence policy (per manifest entry in the experiment):
 3. An optimized-arm artifact clean on every pristine try gets one CONTROL
    replay on the binary that found it (its live ``iter_NN`` binary,
    ``lib.live_binary``). Still crashes there -> its found-binary key goes to
-   ``optimizer_induced`` (unless that key reproduces on pristine through other
-   artifacts); clean there -> ``non_reproducing``; failed -> ``unverified``. A
+   ``optimizer_induced`` (unless its location matches a key that reproduces on
+   pristine through other artifacts, lib/crash_location.same_location: the
+   two binaries differ, so inlining is tolerated, but not the fold shift); clean
+   there -> ``non_reproducing``; failed -> ``unverified``. A
    baseline-arm artifact is never optimizer-induced: its pristine replay IS its
    own replay.
 
@@ -65,29 +69,19 @@ from lib import afl  # noqa: E402
 from lib import target_kind  # noqa: E402
 from lib.crash_classify import (ASAN_REPLAY_OPTIONS, docker_env_args,  # noqa: E402
                                 replay_sanitizer_env, sanitizer_identity)
+from lib.crash_location import (KEY_DEPTH, crash_location,  # noqa: E402
+                                same_location)
 from lib.live_binary import live_binary, live_iter, trial_online_dir  # noqa: E402
-from lib.provenance import _FRAME, _OPTIMIZER_INSERTED, _RUNTIME  # noqa: E402
+from lib.provenance import _FRAME  # noqa: E402
 
 logger = logging.getLogger("triage_upstream")
 
 ARMS = ("baseline", "optimized")
-UNCLASSIFIED = ("unclassified", ())
-KEY_DEPTH = 3
+# No parsable sanitizer report. A real key is a tuple of location frames
+# ("func@file", ...), never this.
+UNCLASSIFIED = ("<unclassified>",)
 STACK_DEPTH = 10
 
-# The same normalisation analysis/cross_check_bugs.py applies (and so
-# dedup_crashes.py keys on): a fold that shifts allocation layout makes ASan
-# report use-after-poison where the pristine build reports heap-use-after-free
-# at the same frame -- one bug, two checks. Copied, not imported: that module
-# pulls in config and the analysis CLI's dependencies at import time.
-_KIND_ALIAS = {
-    "use-after-poison": "heap-use-after-free",
-    "container-overflow": "heap-buffer-overflow",
-}
-# On top of lib.provenance's runtime prefixes: glibc's assert machinery and the
-# process entry, which are never the bug's location.
-_EXTRA_RUNTIME = ("__assert_fail", "__assert_perror_fail", "__assert_rtn")
-_EXTRA_RUNTIME_EXACT = ("_start",)
 # MSan reports findings as WARNING, which crash_classify.SANITIZER_ERROR_RE
 # (ERROR-only) does not see; the run still aborts (exit_code=86).
 _MSAN_WARNING_RE = re.compile(r"WARNING: (MemorySanitizer): ([A-Za-z][A-Za-z0-9_\-]*)")
@@ -133,39 +127,40 @@ def crash_stack(text: str, start: int = 0) -> list[str]:
     return names
 
 
-def _is_runtime(name: str) -> bool:
-    return (name.startswith(_RUNTIME) or name.startswith(_EXTRA_RUNTIME)
-            or name.startswith(_OPTIMIZER_INSERTED) or name in _EXTRA_RUNTIME_EXACT)
-
-
 def dedupe_key(report_text: str | None) -> tuple:
-    """(sanitizer kind, tuple of the top 3 non-runtime frames of the crash stack).
-
-    Identity comes from crash_classify.sanitizer_identity and frame names from
-    lib.provenance's frame regex and runtime/optimizer-inserted prefixes, so the
-    key agrees with the rest of the pipeline. Addresses and line numbers never
-    enter. A UBSan finding with no stack keys on its ``file:line``. No parsable
-    sanitizer report -> ``("unclassified", ())``.
+    """The crash location: a tuple of the top 3 in-project frames of the crash
+    stack (``func@file``, lib/crash_location), runtime/libc/libc++ and fold_*
+    frames dropped, so the key agrees with the rest of the pipeline. Addresses,
+    line numbers and the sanitizer label never enter. A UBSan finding with no
+    stack keys on its ``file:line``; a report whose stack has no in-project
+    frame is ``()``. No parsable sanitizer report -> ``UNCLASSIFIED``.
     """
     text = report_text or ""
-    ident, start = _identity(text)
+    ident, _ = _identity(text)
     if not ident:
         return UNCLASSIFIED
-    kind = _KIND_ALIAS.get(ident["kind"], ident["kind"])
-    frames = [f for f in crash_stack(text, start) if not _is_runtime(f)][:KEY_DEPTH]
-    if not frames and ident.get("sanitizer") == "UndefinedBehaviorSanitizer":
-        frames = [ident["location"]]
-    return kind, tuple(frames)
+    loc = crash_location(text)
+    return loc.key(KEY_DEPTH) if loc else ()
+
+
+def report_label(report_text: str | None) -> str:
+    """The sanitizer label of a report ("heap-buffer-overflow", "ubsan:null",
+    "use-of-uninitialized-value", "allocation-size-too-big"): reported, never
+    part of the key."""
+    loc = crash_location(report_text or "")
+    if loc is not None:
+        return loc.kind
+    ident, _ = _identity(report_text or "")
+    return ident["kind"] if ident else "unclassified"
 
 
 def signature(key: tuple) -> str:
-    """"kind:f1<-f2<-f3", the form dedup_crashes.py prints."""
-    kind, frames = key
-    return f"{kind}:{'<-'.join(frames) or '?'}"
+    """"f1@a.c<-f2@b.c<-f3@c.c", the form dedup_crashes.py prints; "?" for ()."""
+    return "<-".join(key) or "?"
 
 
 def _key_json(key) -> list | None:
-    return None if key is None else [key[0], list(key[1])]
+    return None if key is None else list(key)
 
 
 # --------------------------------------------------------------------------- #
@@ -188,7 +183,13 @@ def classify_run(out: str, inner: int | None) -> dict:
         return {"status": INFRA, "error": _INFRA_INNER[inner]}
     if inner == 0:
         return {"status": CLEAN}
-    if dedupe_key(out) != UNCLASSIFIED:
+    key = dedupe_key(out)
+    if key == ():
+        # A report with no symbolized in-project frame: a crash at no known
+        # place. Unverified, listed on its own -- never one lumped "?" key.
+        return {"status": UNPARSED,
+                "error": f"exit {inner}: sanitizer report without a symbolized in-project frame"}
+    if key != UNCLASSIFIED:
         return {"status": CRASH, "report": out}
     if inner == 124:
         return {"status": INFRA, "error": _INFRA_INNER[124]}
@@ -234,10 +235,17 @@ def _group(key: tuple, rows: list[dict], report_field: str) -> dict:
     arms = sorted({r["arm"] for r in rows}, key=_arm_order)
     text = first[report_field]
     _, start = _identity(text)
+    labels: dict[str, int] = {}
+    for r in rows:
+        lab = report_label(r[report_field])
+        labels[lab] = labels.get(lab, 0) + 1
     return {
         "key": _key_json(key),
         "signature": signature(key),
-        "kind": key[0],
+        # Labels at this location, most common first; "kind" is the earliest
+        # artifact's. Reporting only: the key is the location.
+        "kind": report_label(text),
+        "labels": dict(sorted(labels.items(), key=lambda kv: (-kv[1], kv[0]))),
         "first_seen_s": {a: min(r["time_s"] for r in rows if r["arm"] == a) for a in arms},
         "trials": {a: sorted({r["trial"] for r in rows if r["arm"] == a}) for a in arms},
         "artifacts": {a: sum(1 for r in rows if r["arm"] == a) for a in arms},
@@ -329,18 +337,27 @@ def summarize(records: Iterable[dict], replay: Callable,
     for d in distinct:
         d["reproduces_on_pristine"] = True
 
+    # One pristine report per key, to compare a found-binary crash with: the
+    # two binaries differ, so this is same_location (inlining tolerated), not
+    # key equality -- but without the fold shift: a crash in a fold_* helper
+    # where pristine crashed in the function it replaced may be the fold's own
+    # bug, and filing it as a flaky trigger would hide an optimizer-induced one.
+    pristine_locs = {k: crash_location(v[0]["pristine_report"]) for k, v in by_key.items()}
     induced_rows: dict[tuple, list[dict]] = {}
     for row in rows:
         if row["verdict"] != "found_only":
             continue
-        if row["found_key"] in by_key:
+        loc = crash_location(row["found_report"])
+        same = next((k for k, ploc in pristine_locs.items()
+                     if same_location(loc, ploc, KEY_DEPTH, fold_shift=False)), None)
+        if same is not None:
             # The same bug reproduces on pristine through other artifacts: this
             # input is a flaky/layout-dependent trigger of a real bug, not an
             # optimizer-made one.
             row.update(verdict="non_reproducing",
-                       reason="crashes only on the binary that found it, but its key "
-                              f"{signature(row['found_key'])} reproduces on pristine "
-                              "through other artifacts")
+                       reason="crashes only on the binary that found it, but its location "
+                              f"{signature(row['found_key'])} is {signature(same)}, which "
+                              "reproduces on pristine through other artifacts")
             continue
         induced_rows.setdefault(row["found_key"], []).append(row)
     induced = [_group(k, v, "found_report") for k, v in induced_rows.items()]
@@ -414,13 +431,14 @@ def _md_cell(s) -> str:
 def _crash_table(items: list[dict], verdict: Callable[[dict], str]) -> list[str]:
     if not items:
         return ["_none_", ""]
-    rows = ["| key | kind | first seen (baseline) | first seen (optimized) | "
+    rows = ["| key (location) | labels | first seen (baseline) | first seen (optimized) | "
             "trials (baseline) | trials (optimized) | reproducer | pristine |",
             "|---|---|---|---|---|---|---|---|"]
     for d in items:
         fs, tr = d["first_seen_s"], d["trials"]
+        labels = d.get("labels") or {d["kind"]: 1}
         rows.append("| " + " | ".join(_md_cell(x) for x in (
-            f"`{d['signature']}`", d["kind"],
+            f"`{d['signature']}`", ", ".join(labels),
             _fmt_s(fs.get("baseline")), _fmt_s(fs.get("optimized")),
             ", ".join(tr.get("baseline", [])) or "-", ", ".join(tr.get("optimized", [])) or "-",
             f"`{d['earliest_path']}`", verdict(d))) + " |")
@@ -595,8 +613,12 @@ def classify_env(entry: dict, bin_dir: str, fuzz_target: str) -> dict:
     """
     if target_kind.is_upstream(entry):
         from lib.afl_launch import upstream_sanitizer_env  # noqa: PLC0415
-        return {k: v.replace("symbolize=0", "symbolize=1") for k, v in
-                upstream_sanitizer_env(bin_dir, fuzz_target, target_kind.sanitizer_of(entry))}
+        from lib.crash_classify import MALLOC_UNWIND  # noqa: PLC0415
+        env = {k: v.replace("symbolize=0", "symbolize=1") for k, v in
+               upstream_sanitizer_env(bin_dir, fuzz_target, target_kind.sanitizer_of(entry))}
+        # Full malloc unwind: an allocation error is located by who asked.
+        env["ASAN_OPTIONS"] = f"{env['ASAN_OPTIONS']}:{MALLOC_UNWIND}"
+        return env
     return replay_sanitizer_env(ASAN_REPLAY_OPTIONS)
 
 
